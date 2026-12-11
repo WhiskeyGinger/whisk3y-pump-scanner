@@ -1,0 +1,206 @@
+// Whisk3y Pump Scanner | read-only, no trading or paid trade-stream methods.
+const VERSION = '1.0.0';
+const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
+const int = (x,d,min,max) => x == null || x === '' || !Number.isFinite(Number(x)) ? d : Math.max(min,Math.min(max,Math.floor(Number(x))));
+const finite = x => x == null || x === '' || typeof x === 'boolean' || !Number.isFinite(Number(x)) || Number(x)<0 ? null : Number(x);
+const clean = (x,n=80) => String(x??'').replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,' ').replace(/[\\`*_~|<>\[\]@]/g,'').trim().slice(0,n);
+const sol = x => x == null ? 'Unavailable' : x.toLocaleString('en-US',{maximumFractionDigits:4})+' SOL';
+const money = x => x == null ? 'Unavailable' : '$'+x.toLocaleString('en-US',{maximumFractionDigits:2});
+const ts = x => new Date(x).toISOString();
+const validHook = value => {
+  try {const u=new URL(value);return u.protocol==='https:' && u.hostname==='discord.com' && /^\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+\/?$/.test(u.pathname) && !u.username && !u.password && !u.hash && !u.search;} catch{return false;}
+};
+export function normalize(raw, now=Date.now(), pumpOnly=true) {
+  if (!raw || typeof raw!=='object' || !BASE58.test(raw.mint??'')) return null;
+  const type=String(raw.txType??raw.type??'').toLowerCase();
+  const pool=String(raw.pool??'').toLowerCase();
+  const kind=type==='create'?'launch':['migration','migrate','graduation'].includes(type)?'graduation':null;
+  if (!kind || (pumpOnly && pool && !['pump','pumpfun','pump.fun','pump-amm','pumpswap','pump-swap'].includes(pool))) return null;
+  const sourceTime=finite(raw.blockTime??raw.timestamp);
+  const sourceMs=sourceTime==null?null:sourceTime<1e12?sourceTime*1000:sourceTime;
+  return {key:kind+':'+raw.mint,kind,mint:raw.mint,name:clean(raw.name)||'Unknown token',symbol:clean(raw.symbol,24)||'?',wallet:BASE58.test(raw.traderPublicKey??'')?raw.traderPublicKey:null,signature:SIGNATURE.test(raw.signature??'')?raw.signature:null,cap:finite(raw.marketCapSol),buy:finite(raw.solAmount),initialTokens:finite(raw.initialBuy),curveSol:finite(raw.vSolInBondingCurve),pool:pool||null,received:now,sourceMs:sourceMs!==null && sourceMs<=now+5000 && sourceMs>now-86400000?sourceMs:null};
+}
+export function launchEmbed(e,now=Date.now()) {
+  const fields=[{name:'Market cap (feed)',value:sol(e.cap),inline:true},{name:'Initial buy (SOL)',value:sol(e.buy),inline:true},{name:'Feed → queued send',value:Math.max(0,now-e.received)+' ms',inline:true},{name:'Contract address',value:'`'+e.mint+'`'},{name:'Research',value:'[Pump.fun](https://pump.fun/coin/'+e.mint+') • [Solscan](https://solscan.io/token/'+e.mint+') • [DexScreener](https://dexscreener.com/solana/'+e.mint+')'}];
+  if(e.wallet)fields.splice(3,0,{name:'Creator wallet (feed)',value:'[View wallet](https://solscan.io/account/'+e.wallet+')',inline:true});
+  if(e.signature)fields.push({name:'Transaction',value:'[View on Solscan](https://solscan.io/tx/'+e.signature+')'});
+  return {title:(e.kind==='graduation'?'🎓 MIGRATION DETECTED':'🚀 NEW LAUNCH')+' | '+e.name+' ($'+e.symbol+')',url:'https://pump.fun/coin/'+e.mint,color:e.kind==='graduation'?0x9b59b6:0x26d07c,fields,timestamp:ts(e.received),footer:{text:'WHISK3Y INTELLIGENCE • Unverified event • Not a buy signal'}};
+}
+export function detailEmbed(e,d,now=Date.now()){
+  const fields=[{name:'Contract address',value:'`'+e.mint+'`'},{name:'DEX liquidity (indexed pair)',value:money(d.liquidity),inline:true},{name:'DEX volume (5m)',value:money(d.volume),inline:true},{name:'Top 10 token accounts',value:d.concentration==null?'Unavailable':d.concentration.toFixed(2)+'% of supply',inline:true},{name:'Creator recent signatures',value:d.signatures==null?'Unavailable':d.signatures+' (max 20; not token launches)',inline:true},{name:'Mint authority',value:d.mintAuthority??'Unavailable',inline:true},{name:'Freeze authority',value:d.freezeAuthority??'Unavailable',inline:true},{name:'Indexed social links',value:d.socials?.length?d.socials.join(' • '):'Not indexed / unavailable'}];
+  return {title:'🔎 TOKEN SNAPSHOT | '+e.name+' ($'+e.symbol+')',url:'https://pump.fun/coin/'+e.mint,color:0x3498db,fields,description:'Account concentration can include bonding curves, pool vaults and multiple accounts per owner. Missing data is not a safety signal.',timestamp:ts(now),footer:{text:'WHISK3Y • Read-only snapshot • Not audited or a buy signal'}};
+}
+async function fetchTimed(url,opts={},ms=6000){
+  // For WebSocket upgrades, clear the handshake deadline once connected.
+  if(opts.headers?.Upgrade==='websocket'){const c=new AbortController();const t=setTimeout(()=>c.abort(),ms);try{return await fetch(url,{...opts,signal:c.signal,redirect:'error'});}finally{clearTimeout(t);}}
+  return fetch(url,{...opts,signal:AbortSignal.timeout(ms),redirect:'error'});
+}
+async function rpc(url,method,params){
+  if(!url)return null;
+  try {const r=await fetchTimed(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}); if(!r.ok)return null; const j=await r.json();return j.error?null:j.result??null;}catch{return null;}
+}
+function safeSocial(x){
+  try{const u=new URL(x);const host=u.hostname.toLowerCase(); if(u.protocol!=='https:'||u.username||u.password||!['x.com','twitter.com','t.me','discord.gg','discord.com','www.x.com'].includes(host))return null; return '['+host+']('+u.origin+u.pathname.split('/').map(encodeURIComponent).join('/')+')';}catch{return null;}
+}
+export async function enrich(e,rpcUrl){
+  const opt={commitment:'confirmed'};
+  const dex=async()=>{try{const r=await fetchTimed('https://api.dexscreener.com/token-pairs/v1/solana/'+e.mint);if(!r.ok)return null;const a=await r.json();return Array.isArray(a)?a.filter(p=>p.baseToken?.address===e.mint).sort((a,b)=>(finite(b.liquidity?.usd)??-1)-(finite(a.liquidity?.usd)??-1))[0]??null:null;}catch{return null;}};
+  const [pair,largest,supply,info,sigs]=await Promise.all([dex(),rpc(rpcUrl,'getTokenLargestAccounts',[e.mint,opt]),rpc(rpcUrl,'getTokenSupply',[e.mint,opt]),rpc(rpcUrl,'getAccountInfo',[e.mint,{...opt,encoding:'jsonParsed'}]),e.wallet?rpc(rpcUrl,'getSignaturesForAddress',[e.wallet,{...opt,limit:20}]):null]);
+  let concentration=null;
+  try{const total=BigInt(supply?.value?.amount??0);if(total>0n&&Array.isArray(largest?.value)){const sum=largest.value.slice(0,10).reduce((a,b)=>a+BigInt(b.amount),0n);if(sum<=total)concentration=Number(sum*10000n/total)/100;}}catch{}
+  const parsed=info?.value?.data?.parsed?.info;
+  const authority=k=>parsed&&Object.hasOwn(parsed,k)?parsed[k]===null?'None reported':'Present':'Unavailable';
+  return {liquidity:finite(pair?.liquidity?.usd),volume:finite(pair?.volume?.m5),concentration,signatures:Array.isArray(sigs)?sigs.length:null,mintAuthority:authority('mintAuthority'),freezeAuthority:authority('freezeAuthority'),socials:Array.isArray(pair?.info?.socials)?pair.info.socials.map(x=>safeSocial(x.url)).filter(Boolean).slice(0,3):[]};
+}
+export async function postDiscord(url,embeds){
+  if(!validHook(url))return {permanent:true,status:0};
+  try{
+    const r=await fetchTimed(url+'?wait=true',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'Whisk3y',allowed_mentions:{parse:[]},embeds})},8000);
+    const reset=Number(r.headers.get('x-ratelimit-reset-after'))||0;
+    const blocked=r.headers.get('x-ratelimit-remaining')==='0'?Math.ceil(reset*1000)+100:0;
+    if(r.ok){await r.text();return {ok:true,delay:blocked};}
+    if(r.status===429){let j={};try{j=await r.json();}catch{};return {retry:true,status:429,delay:Math.max(1000,Math.ceil((Number(j.retry_after)||Number(r.headers.get('retry-after'))||2)*1000)+100)};}
+    await r.arrayBuffer();
+    return {permanent:r.status>=400&&r.status<500,status:r.status,retry:r.status>=500};
+  }catch{return {retry:true,status:0};}
+}
+const MAX_PENDING=2000, ALARM_MS=30000;
+export class Scanner {
+  constructor(ctx,env){
+    this.ctx=ctx;this.env=env;this.sql=ctx.storage.sql;
+    this.sql.exec('CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, received INTEGER NOT NULL, due INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, latency INTEGER)');
+    this.sql.exec('CREATE INDEX IF NOT EXISTS pending_due ON events(kind,due) WHERE state=0');
+    this.sql.exec('CREATE INDEX IF NOT EXISTS done_received ON events(received) WHERE state<>0');
+    this.sql.exec("CREATE INDEX IF NOT EXISTS launch_latency ON events(received DESC) WHERE kind='launch' AND state=1 AND latency IS NOT NULL");
+    this.sql.exec('CREATE TABLE IF NOT EXISTS metrics (key TEXT PRIMARY KEY, value INTEGER NOT NULL)');
+    this.sock=null;this.connecting=null;this.draining=false;this.detailing=false;this.nextConnect=0;this.failures=0;this.lastWire=0;this.lastEvent=0;this.connectedSince=0;this.detailWindow=0;this.detailCount=0;this.hookReady=new Map();this.timer=null;this.timerAt=0;this.lastCleanup=0;this.error=null;
+  }
+  metric(k,n=1){this.sql.exec('INSERT INTO metrics VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=value+excluded.value',k,n);}
+  async watchdog(){const at=await this.ctx.storage.getAlarm();if(at===null||at>Date.now()+ALARM_MS)await this.ctx.storage.setAlarm(Date.now()+ALARM_MS);}
+  wake(ms=0){
+    const at=Date.now()+ms;if(this.timer&&this.timerAt<=at)return;
+    if(this.timer)clearTimeout(this.timer);this.timerAt=at;
+    this.timer=setTimeout(()=>{this.timer=null;this.timerAt=0;this.ctx.waitUntil(this.tick().catch(()=>{this.error='tick_failed';}));},ms);
+  }
+  enabled(){return this.env.ENABLED!=='false'&&validHook(this.env.DISCORD_LAUNCH_WEBHOOK);}
+  detailsEnabled(){const u=this.env.DISCORD_DETAILS_WEBHOOK;return validHook(u)&&u!==this.env.DISCORD_LAUNCH_WEBHOOK&&u!==this.env.DISCORD_GRADUATED_WEBHOOK;}
+  hook(kind){return kind==='detail'?this.env.DISCORD_DETAILS_WEBHOOK:kind==='graduation'?(this.env.DISCORD_GRADUATED_WEBHOOK||this.env.DISCORD_LAUNCH_WEBHOOK):this.env.DISCORD_LAUNCH_WEBHOOK;}
+  async connect(){
+    if(this.sock?.readyState===1||this.connecting||Date.now()<this.nextConnect||!this.enabled())return;
+    const run=async()=>{
+      try{
+        const suffix=this.env.PUMPPORTAL_API_KEY?'?api-key='+encodeURIComponent(this.env.PUMPPORTAL_API_KEY):'';
+        const r=await fetchTimed('https://pumpportal.fun/api/data'+suffix,{headers:{Upgrade:'websocket'}},10000);
+        const ws=r.webSocket;if(!ws||r.status!==101)throw Error('upgrade');
+        this.sock=ws;this.lastWire=Date.now();this.connectedSince=Date.now();
+        ws.addEventListener('message',ev=>{if(this.sock!==ws)return;this.lastWire=Date.now();try{const data=JSON.parse(typeof ev.data==='string'?ev.data:new TextDecoder().decode(ev.data));for(const raw of Array.isArray(data)?data:[data])this.ingest(raw);}catch{this.error='message_parse_failed';}});
+        const lost=()=>{if(this.sock!==ws)return;this.sock=null;try{ws.close();}catch{};this.scheduleReconnect();};
+        ws.addEventListener('close',lost);ws.addEventListener('error',lost);ws.accept();
+        ws.send(JSON.stringify({method:'subscribeNewToken'}));ws.send(JSON.stringify({method:'subscribeMigration'}));
+        this.error=null;
+      }catch{if(this.sock){try{this.sock.close();}catch{};this.sock=null;}this.error='feed_connection_failed';this.scheduleReconnect();}
+    };
+    this.connecting=run();try{await this.connecting;}finally{this.connecting=null;}
+  }
+  scheduleReconnect(){this.failures++;const delay=Math.min(30000,1000*2**Math.min(5,this.failures))+Math.floor(Math.random()*500);this.nextConnect=Date.now()+delay;this.wake(delay);}
+  ingest(raw){
+    const e=normalize(raw,Date.now(),this.env.PUMP_ONLY!=='false');if(!e)return;this.lastEvent=Date.now();this.failures=0;
+    const min=finite(this.env.MIN_DEV_BUY_SOL)??0;
+    if(e.kind==='launch'&&min>0&&(e.buy===null||e.buy<min))return;
+    if(e.sourceMs&&Date.now()-e.sourceMs>int(this.env.MAX_ALERT_AGE_SECONDS,300,30,3600)*1000)return;
+    // Limit only pending rows, not the entire deduplication history.
+    const full=this.sql.exec('SELECT 1 FROM events WHERE state=0 LIMIT 1 OFFSET ?',MAX_PENDING-1).toArray().length;
+    if(full){this.metric('overflow');return;}
+    const r=this.sql.exec('INSERT OR IGNORE INTO events(id,kind,payload,received,due) VALUES (?,?,?,?,?)',e.key,e.kind,JSON.stringify(e),e.received,e.received);
+    if(r.rowsWritten)this.wake(0);
+  }
+  async tick(){
+    await this.watchdog();
+    if(!this.enabled()){if(this.sock){const s=this.sock;this.sock=null;try{s.close();}catch{}}return;}
+    const now=Date.now();
+    if(this.sock&&((now-this.lastWire>120000)||(now-this.connectedSince>14*60*1000&&now-this.lastEvent>60000))){
+      const s=this.sock;this.sock=null;try{s.close();}catch{};this.nextConnect=0;
+    }
+    if(!this.sock&&!this.connecting){if(now>=this.nextConnect)this.ctx.waitUntil(this.connect());else this.wake(this.nextConnect-now);}
+    if(now-this.lastCleanup>3600000){
+      this.sql.exec("UPDATE events SET state=2 WHERE state=0 AND kind='detail' AND received<?",now-300000);
+      this.sql.exec('DELETE FROM events WHERE state<>0 AND received<?',now-7*86400000);this.lastCleanup=now;
+    }
+    if(!this.draining){this.draining=true;this.ctx.waitUntil(this.drain().catch(()=>{this.error='delivery_failed';}).finally(()=>{this.draining=false;this.schedulePending();}));}
+    if(!this.detailing&&this.detailsEnabled()&&int(this.env.DETAILS_PER_MINUTE,6,0,30)>0){this.detailing=true;this.ctx.waitUntil(this.doDetail().catch(()=>{this.error='enrichment_failed';}).finally(()=>{this.detailing=false;this.schedulePending();}));}
+  }
+  schedulePending(){
+    const now=Date.now();const row=this.sql.exec('SELECT MIN(due) as due FROM events WHERE state=0 AND kind<>\'detail\'').one();
+    if(row.due!=null){if(!this.draining)this.wake(Math.max(100,row.due-now));}
+    if(this.detailsEnabled()&&int(this.env.DETAILS_PER_MINUTE,6,0,30)>0&&!this.detailing){
+      const d=this.sql.exec("SELECT MIN(due) as due FROM events WHERE state=0 AND kind='detail'").one();
+      if(d.due!=null)this.wake(Math.max(100,d.due-now));
+    }
+  }
+  async drain(){
+    const now=Date.now(), cutoff=now-int(this.env.MAX_ALERT_AGE_SECONDS,300,30,3600)*1000;
+    this.sql.exec("UPDATE events SET state=2 WHERE state=0 AND kind<>'detail' AND received<?",cutoff);
+    for(const kind of ['launch','graduation']){
+      const url=this.hook(kind), ready=this.hookReady.get(url)||0;
+      if(ready>Date.now()){this.sql.exec('UPDATE events SET due=? WHERE state=0 AND kind=? AND due<?',ready,kind,ready);continue;}
+      const rows=this.sql.exec('SELECT * FROM events WHERE state=0 AND kind=? AND due<=? ORDER BY received LIMIT 4',kind,Date.now()).toArray();
+      if(!rows.length)continue;
+      const embeds=rows.map(x=>launchEmbed(JSON.parse(x.payload)));
+      const result=await postDiscord(url,embeds); // max four short embeds to stay below Discord aggregate limits
+      const delivered=Date.now();
+      if(result.ok){
+        if(this.error?.startsWith('discord_'))this.error=null;
+        this.hookReady.set(url,delivered+(result.delay||0));
+        for(const x of rows){
+          this.sql.exec('UPDATE events SET state=1,latency=? WHERE id=?',delivered-x.received,x.id);
+          if(kind==='launch'&&this.detailsEnabled()&&int(this.env.DETAILS_PER_MINUTE,6,0,30)>0){
+            const cap=int(this.env.DETAILS_PER_MINUTE,6,0,30);const minute=Math.floor(delivered/60000);
+            if(this.detailWindow!==minute){this.detailWindow=minute;this.detailCount=0;}
+            if(this.detailCount<cap){this.detailCount++;this.sql.exec("INSERT OR IGNORE INTO events(id,kind,payload,received,due) VALUES (?,'detail',?,?,?)",'detail:'+x.id,x.payload,x.received,delivered+5000);}
+          }
+        }
+      }else this.failRows(rows,result,url);
+    }
+  }
+  failRows(rows,result,url){
+    const now=Date.now();
+    if(result.status===429)this.hookReady.set(url,now+result.delay);
+    for(const x of rows){const terminal=result.permanent||x.attempts>=5;const delay=result.delay||Math.min(60000,1000*2**x.attempts);this.sql.exec('UPDATE events SET state=?, attempts=attempts+1,due=? WHERE id=?',terminal?2:0,now+delay,x.id);}
+    this.error='discord_'+(result.status||'network_or_configuration');
+  }
+  async doDetail(){
+    const now=Date.now();this.sql.exec("UPDATE events SET state=2 WHERE state=0 AND kind='detail' AND received<?",now-300000);
+    const url=this.hook('detail'),ready=this.hookReady.get(url)||0;if(ready>now){this.sql.exec("UPDATE events SET due=? WHERE state=0 AND kind='detail' AND due<?",ready,ready);return;}
+    const row=this.sql.exec("SELECT * FROM events WHERE state=0 AND kind='detail' AND due<=? ORDER BY received LIMIT 1",now).toArray()[0];if(!row)return;
+    const e=JSON.parse(row.payload);const d=await enrich(e,this.env.SOLANA_RPC_URL);
+    const result=await postDiscord(url,[detailEmbed(e,d)]);
+    if(result.ok){this.hookReady.set(url,Date.now()+(result.delay||0));this.sql.exec('UPDATE events SET state=1,latency=? WHERE id=?',Date.now()-row.received,row.id);}
+    else this.failRows([row],result,url);
+  }
+  async alarm(){await this.ctx.storage.setAlarm(Date.now()+ALARM_MS);await this.tick();}
+  async fetch(req){
+    const path=new URL(req.url).pathname;
+    if(path==='/tick'){await this.tick();return Response.json({ok:true});}
+    if(path==='/health'){
+      const rows=this.sql.exec('SELECT kind,state,COUNT(*) as count FROM events GROUP BY kind,state').toArray().map(r=>({...r,state:['pending','delivered','expired_or_failed'][r.state]}));
+      const lat=this.sql.exec("SELECT latency FROM events WHERE kind='launch' AND state=1 AND latency IS NOT NULL ORDER BY received DESC LIMIT 1000").toArray().map(x=>x.latency).sort((a,b)=>a-b);
+      const pct=p=>lat.length?lat[Math.ceil(lat.length*p)-1]:null;
+      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
+    }
+    return new Response('Not found',{status:404});
+  }
+}
+function stub(env){return env.SCANNER.get(env.SCANNER.idFromName('whisk3y-singleton'));}
+export default {
+  async fetch(req,env){
+    const path=new URL(req.url).pathname;
+    if(path==='/'||path==='/health'){
+      if(env.ADMIN_TOKEN&&req.headers.get('authorization')!=='Bearer '+env.ADMIN_TOKEN)return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,diagnostics:'protected'});
+      return stub(env).fetch('https://internal/health');
+    }
+    if(path==='/start'&&req.method==='POST'&&env.ADMIN_TOKEN&&req.headers.get('authorization')==='Bearer '+env.ADMIN_TOKEN)return stub(env).fetch('https://internal/tick');
+    return new Response('Not found',{status:404});
+  },
+  async scheduled(_event,env,ctx){ctx.waitUntil(stub(env).fetch('https://internal/tick'));}
+};

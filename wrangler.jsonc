@@ -1,0 +1,33 @@
+{
+  "name": "whisk3y-pump-scanner",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SCANNER",
+        "class_name": "Scanner"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "Scanner"
+      ]
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "* * * * *"
+    ]
+  },
+  "vars": {
+    "ENABLED": "true",
+    "DETAILS_PER_MINUTE": "6",
+    "MAX_ALERT_AGE_SECONDS": "300",
+    "MIN_DEV_BUY_SOL": "0",
+    "PUMP_ONLY": "true"
+  }
+}
