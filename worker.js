@@ -1,5 +1,5 @@
 // Whisk3y Pump Scanner | read-only, no trading or paid trade-stream methods.
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
 const int = (x,d,min,max) => x == null || x === '' || !Number.isFinite(Number(x)) ? d : Math.max(min,Math.min(max,Math.floor(Number(x))));
@@ -32,7 +32,7 @@ export function detailEmbed(e,d,now=Date.now()){
   return {title:'🔎 TOKEN SNAPSHOT | '+e.name+' ($'+e.symbol+')',url:'https://pump.fun/coin/'+e.mint,color:0x3498db,fields,description:'Account concentration can include bonding curves, pool vaults and multiple accounts per owner. Missing data is not a safety signal.',timestamp:ts(now),footer:{text:'WHISK3Y • Read-only snapshot • Not audited or a buy signal'}};
 }
 async function fetchTimed(url,opts={},ms=6000){
-  return fetch(url,{...opts,signal:AbortSignal.timeout(ms),redirect:'error'});
+  return fetch(url,{...opts,signal:AbortSignal.timeout(ms),redirect:'manual'});
 }
 async function rpc(url,method,params){
   if(!url)return null;
@@ -52,16 +52,16 @@ export async function enrich(e,rpcUrl){
   return {liquidity:finite(pair?.liquidity?.usd),volume:finite(pair?.volume?.m5),concentration,signatures:Array.isArray(sigs)?sigs.length:null,mintAuthority:authority('mintAuthority'),freezeAuthority:authority('freezeAuthority'),socials:Array.isArray(pair?.info?.socials)?pair.info.socials.map(x=>safeSocial(x.url)).filter(Boolean).slice(0,3):[]};
 }
 export async function postDiscord(url,embeds){
-  if(!validHook(url))return {permanent:true,status:0};
+  if(!validHook(url))return {permanent:true,status:0,error:'invalid_webhook_configuration'};
   try{
     const r=await fetchTimed(url+'?wait=true',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'Whisk3y',allowed_mentions:{parse:[]},embeds})},8000);
     const reset=Number(r.headers.get('x-ratelimit-reset-after'))||0;
     const blocked=r.headers.get('x-ratelimit-remaining')==='0'?Math.ceil(reset*1000)+100:0;
-    if(r.ok){await r.text();return {ok:true,delay:blocked};}
+    if(r.ok){try{await r.body?.cancel();}catch{};return {ok:true,status:r.status,delay:blocked};}
     if(r.status===429){let j={};try{j=await r.json();}catch{};return {retry:true,status:429,delay:Math.max(1000,Math.ceil((Number(j.retry_after)||Number(r.headers.get('retry-after'))||2)*1000)+100)};}
     await r.arrayBuffer();
-    return {permanent:r.status>=400&&r.status<500,status:r.status,retry:r.status>=500};
-  }catch{return {retry:true,status:0};}
+    return {permanent:r.status>=300&&r.status<500,status:r.status,retry:r.status>=500,error:'http_'+r.status};
+  }catch(err){const m=String(err?.message??'');const tag=/timeout|timed out|abort/i.test(m)?'timeout_or_abort':/redirect/i.test(m)?'redirect_configuration':/network|connection|disconnected|fetch/i.test(m)?'network':'runtime_exception';return {retry:true,status:0,error:tag};}
 }
 const MAX_PENDING=2000, ALARM_MS=30000;
 export class Scanner {
@@ -73,7 +73,7 @@ export class Scanner {
     this.sql.exec("CREATE INDEX IF NOT EXISTS launch_latency ON events(received DESC) WHERE kind='launch' AND state=1 AND latency IS NOT NULL");
     this.sql.exec('CREATE TABLE IF NOT EXISTS metrics (key TEXT PRIMARY KEY, value INTEGER NOT NULL)');
     this.sock=null;this.connecting=null;this.draining=false;this.detailing=false;this.nextConnect=0;this.failures=0;this.lastWire=0;this.lastEvent=0;this.connectedSince=0;this.detailWindow=0;this.detailCount=0;this.hookReady=new Map();this.timer=null;this.timerAt=0;this.lastCleanup=0;this.error=null;
-    this.feedStage='idle';this.feedError=null;this.feedHandshakeStatus=null;this.lastConnectAttempt=0;this.lastFeedCloseCode=null;
+    this.discordStatus=null;this.discordError=null;this.lastDiscordAccepted=null;this.feedStage='idle';this.feedError=null;this.feedHandshakeStatus=null;this.lastConnectAttempt=0;this.lastFeedCloseCode=null;
     const cooldown=this.sql.exec("SELECT key,value FROM metrics WHERE key IN ('feed_cooldown_until','feed_cooldown_status')").toArray();
     this.nextConnect=Math.max(0,cooldown.find(x=>x.key==='feed_cooldown_until')?.value??0);
     if(this.nextConnect>Date.now()){this.feedHandshakeStatus=cooldown.find(x=>x.key==='feed_cooldown_status')?.value??null;this.feedStage='cooldown';this.feedError='provider_cooldown';}
@@ -186,7 +186,9 @@ export class Scanner {
       const embeds=rows.map(x=>launchEmbed(JSON.parse(x.payload)));
       const result=await postDiscord(url,embeds); // max four short embeds to stay below Discord aggregate limits
       const delivered=Date.now();
+      this.discordStatus=result.status??null;this.discordError=result.ok?null:(result.error??'http_'+result.status);
       if(result.ok){
+        this.lastDiscordAccepted=delivered;
         if(this.error?.startsWith('discord_'))this.error=null;
         this.hookReady.set(url,delivered+(result.delay||0));
         for(const x of rows){
@@ -204,7 +206,7 @@ export class Scanner {
     const now=Date.now();
     if(result.status===429)this.hookReady.set(url,now+result.delay);
     for(const x of rows){const terminal=result.permanent||x.attempts>=5;const delay=result.delay||Math.min(60000,1000*2**x.attempts);this.sql.exec('UPDATE events SET state=?, attempts=attempts+1,due=? WHERE id=?',terminal?2:0,now+delay,x.id);}
-    this.error='discord_'+(result.status||'network_or_configuration');
+    this.error='discord_'+(result.status||result.error||'network_or_configuration');
   }
   async doDetail(){
     const now=Date.now();this.sql.exec("UPDATE events SET state=2 WHERE state=0 AND kind='detail' AND received<?",now-300000);
@@ -223,7 +225,7 @@ export class Scanner {
       const rows=this.sql.exec('SELECT kind,state,COUNT(*) as count FROM events GROUP BY kind,state').toArray().map(r=>({...r,state:['pending','delivered','expired_or_failed'][r.state]}));
       const lat=this.sql.exec("SELECT latency FROM events WHERE kind='launch' AND state=1 AND latency IS NOT NULL ORDER BY received DESC LIMIT 1000").toArray().map(x=>x.latency).sort((a,b)=>a-b);
       const pct=p=>lat.length?lat[Math.ceil(lat.length*p)-1]:null;
-      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
+      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),discordStatus:this.discordStatus,discordError:this.discordError,lastDiscordAccepted:this.lastDiscordAccepted?ts(this.lastDiscordAccepted):null,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
     }
     return new Response('Not found',{status:404});
   }
