@@ -1,5 +1,5 @@
 // Whisk3y Pump Scanner | read-only, no trading or paid trade-stream methods.
-const VERSION = '1.0.2';
+const VERSION = '1.0.3';
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
 const int = (x,d,min,max) => x == null || x === '' || !Number.isFinite(Number(x)) ? d : Math.max(min,Math.min(max,Math.floor(Number(x))));
@@ -218,9 +218,25 @@ export class Scanner {
     else this.failRows([row],result,url);
   }
   async alarm(){await this.ctx.storage.setAlarm(Date.now()+ALARM_MS);await this.tick();}
+  // Read-only handoff: accessible ONLY through a same-account Durable Object binding.
+  // No public route, no new writes, no additional PumpPortal connection.
+  alphaFeed(since, now=Date.now()){
+    const cutoff=Math.max(now-15*60000,Math.min(now,Number.isFinite(since)?since:now-180000));
+    const cap=480;
+    // Use existing indexes; pending and completed/failed rows are all eligible.
+    const done=this.sql.exec("SELECT id,kind,received FROM events WHERE state<>0 AND received>=? AND kind IN ('launch','graduation') ORDER BY received DESC LIMIT ?",cutoff,cap+1).toArray();
+    const pending=['launch','graduation'].flatMap(kind=>this.sql.exec("SELECT id,kind,received FROM events WHERE state=0 AND kind=? AND due>=? AND received>=? ORDER BY due DESC LIMIT ?",kind,cutoff,cutoff,cap+1).toArray());
+    const rows=[...done,...pending].sort((a,b)=>b.received-a.received);
+    const events=rows.slice(0,cap).map(r=>({mint:r.id.slice(r.kind.length+1),kind:r.kind,received:r.received})).filter(r=>BASE58.test(r.mint)&&r.received<=now);
+    return {bridgeVersion:1,version:VERSION,events,limited:rows.length>cap,feedConnected:this.sock?.readyState===1,lastEvent:this.lastEvent||null,asOf:now};
+  }
   async fetch(req){
     const path=new URL(req.url).pathname;
     if(path==='/tick'){await this.tick();return Response.json({ok:true});}
+    if(path==='/alpha-feed'&&req.method==='GET'){
+      const q=new URL(req.url).searchParams.get('since');
+      return Response.json(this.alphaFeed(q===null?NaN:Number(q)),{headers:{'cache-control':'no-store'}});
+    }
     if(path==='/health'){
       const rows=this.sql.exec('SELECT kind,state,COUNT(*) as count FROM events GROUP BY kind,state').toArray().map(r=>({...r,state:['pending','delivered','expired_or_failed'][r.state]}));
       const lat=this.sql.exec("SELECT latency FROM events WHERE kind='launch' AND state=1 AND latency IS NOT NULL ORDER BY received DESC LIMIT 1000").toArray().map(x=>x.latency).sort((a,b)=>a-b);
