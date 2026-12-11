@@ -1,5 +1,5 @@
 // Whisk3y Pump Scanner | read-only, no trading or paid trade-stream methods.
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
 const int = (x,d,min,max) => x == null || x === '' || !Number.isFinite(Number(x)) ? d : Math.max(min,Math.min(max,Math.floor(Number(x))));
@@ -32,8 +32,6 @@ export function detailEmbed(e,d,now=Date.now()){
   return {title:'🔎 TOKEN SNAPSHOT | '+e.name+' ($'+e.symbol+')',url:'https://pump.fun/coin/'+e.mint,color:0x3498db,fields,description:'Account concentration can include bonding curves, pool vaults and multiple accounts per owner. Missing data is not a safety signal.',timestamp:ts(now),footer:{text:'WHISK3Y • Read-only snapshot • Not audited or a buy signal'}};
 }
 async function fetchTimed(url,opts={},ms=6000){
-  // For WebSocket upgrades, clear the handshake deadline once connected.
-  if(opts.headers?.Upgrade==='websocket'){const c=new AbortController();const t=setTimeout(()=>c.abort(),ms);try{return await fetch(url,{...opts,signal:c.signal,redirect:'error'});}finally{clearTimeout(t);}}
   return fetch(url,{...opts,signal:AbortSignal.timeout(ms),redirect:'error'});
 }
 async function rpc(url,method,params){
@@ -75,6 +73,10 @@ export class Scanner {
     this.sql.exec("CREATE INDEX IF NOT EXISTS launch_latency ON events(received DESC) WHERE kind='launch' AND state=1 AND latency IS NOT NULL");
     this.sql.exec('CREATE TABLE IF NOT EXISTS metrics (key TEXT PRIMARY KEY, value INTEGER NOT NULL)');
     this.sock=null;this.connecting=null;this.draining=false;this.detailing=false;this.nextConnect=0;this.failures=0;this.lastWire=0;this.lastEvent=0;this.connectedSince=0;this.detailWindow=0;this.detailCount=0;this.hookReady=new Map();this.timer=null;this.timerAt=0;this.lastCleanup=0;this.error=null;
+    this.feedStage='idle';this.feedError=null;this.feedHandshakeStatus=null;this.lastConnectAttempt=0;this.lastFeedCloseCode=null;
+    const cooldown=this.sql.exec("SELECT key,value FROM metrics WHERE key IN ('feed_cooldown_until','feed_cooldown_status')").toArray();
+    this.nextConnect=Math.max(0,cooldown.find(x=>x.key==='feed_cooldown_until')?.value??0);
+    if(this.nextConnect>Date.now()){this.feedHandshakeStatus=cooldown.find(x=>x.key==='feed_cooldown_status')?.value??null;this.feedStage='cooldown';this.feedError='provider_cooldown';}
   }
   metric(k,n=1){this.sql.exec('INSERT INTO metrics VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=value+excluded.value',k,n);}
   async watchdog(){const at=await this.ctx.storage.getAlarm();if(at===null||at>Date.now()+ALARM_MS)await this.ctx.storage.setAlarm(Date.now()+ALARM_MS);}
@@ -89,23 +91,58 @@ export class Scanner {
   async connect(){
     if(this.sock?.readyState===1||this.connecting||Date.now()<this.nextConnect||!this.enabled())return;
     const run=async()=>{
+      this.lastConnectAttempt=Date.now();this.feedStage='handshake';this.feedHandshakeStatus=null;
       try{
         const suffix=this.env.PUMPPORTAL_API_KEY?'?api-key='+encodeURIComponent(this.env.PUMPPORTAL_API_KEY):'';
-        const r=await fetchTimed('https://pumpportal.fun/api/data'+suffix,{headers:{Upgrade:'websocket'}},10000);
-        const ws=r.webSocket;if(!ws||r.status!==101)throw Error('upgrade');
+        // Cloudflare's documented WebSocket upgrade path. No AbortSignal or
+        // redirect-following: retain the handshake status and never forward a key.
+        const r=await fetch('https://pumpportal.fun/api/data'+suffix,{headers:{Upgrade:'websocket'},redirect:'manual'});
+        this.feedHandshakeStatus=r.status;
+        const ws=r.webSocket;
+        if(!ws||r.status!==101){
+          this.feedError='upgrade_http_'+r.status;
+          this.error=this.feedError;
+          try{await r.body?.cancel();}catch{}
+          this.scheduleReconnect([401,403,429].includes(r.status)?3600000:null);
+          return;
+        }
+        this.feedStage='accepting';
         this.sock=ws;this.lastWire=Date.now();this.connectedSince=Date.now();
-        ws.addEventListener('message',ev=>{if(this.sock!==ws)return;this.lastWire=Date.now();try{const data=JSON.parse(typeof ev.data==='string'?ev.data:new TextDecoder().decode(ev.data));for(const raw of Array.isArray(data)?data:[data])this.ingest(raw);}catch{this.error='message_parse_failed';}});
-        const lost=()=>{if(this.sock!==ws)return;this.sock=null;try{ws.close();}catch{};this.scheduleReconnect();};
-        ws.addEventListener('close',lost);ws.addEventListener('error',lost);ws.accept();
+        ws.addEventListener('message',ev=>{if(this.sock!==ws)return;this.lastWire=Date.now();try{const data=JSON.parse(typeof ev.data==='string'?ev.data:new TextDecoder().decode(ev.data));for(const raw of Array.isArray(data)?data:[data]){
+          if(raw&&typeof raw==='object'&&(raw.error||typeof raw.message==='string'&&/error|invalid|denied|unauthorized|forbidden|rate.limit/i.test(raw.message))){
+            this.feedError='subscription_rejected';this.error=this.feedError;this.feedStage='subscription_rejected';
+            this.sock=null;try{ws.close(1000,'Subscription rejected');}catch{}
+            this.scheduleReconnect(3600000);break;
+          }
+          this.ingest(raw);
+        }}catch{this.error='message_parse_failed';}});
+        const lost=(ev)=>{if(this.sock!==ws)return;this.sock=null;this.lastFeedCloseCode=Number.isInteger(ev?.code)?ev.code:null;this.feedError='socket_'+(this.lastFeedCloseCode??'error');this.error=this.feedError;try{ws.close();}catch{};this.scheduleReconnect(this.lastFeedCloseCode===1008?3600000:null);};
+        ws.addEventListener('close',lost);ws.addEventListener('error',lost);
+        ws.accept();
+        this.feedStage='subscribing';
         ws.send(JSON.stringify({method:'subscribeNewToken'}));ws.send(JSON.stringify({method:'subscribeMigration'}));
-        this.error=null;
-      }catch{if(this.sock){try{this.sock.close();}catch{};this.sock=null;}this.error='feed_connection_failed';this.scheduleReconnect();}
+        this.feedStage='connected';this.feedError=null;this.error=null;this.nextConnect=0;
+      }catch(err){
+        const stage=this.feedStage;
+        if(this.sock){const ws=this.sock;this.sock=null;try{ws.close();}catch{}}
+        // Deliberately don't expose URLs, credentials, response bodies or raw errors.
+        const msg=String(err?.message??'');const tag=/timeout|timed out/i.test(msg)?'timeout':/abort/i.test(msg)?'aborted':/network|connection|socket|fetch|disconnected/i.test(msg)?'network':/not supported|unsupported/i.test(msg)?'unsupported':'exception';
+        this.feedError=stage+'_'+tag;this.error=this.feedError;
+        const status=msg.match(/(?:status(?: code)?|response|HTTP)\s*[:=]?\s*(401|403|429)\b/i);
+        if(status)this.feedHandshakeStatus=Number(status[1]);
+        this.scheduleReconnect(status?3600000:null);
+      }
     };
     this.connecting=run();try{await this.connecting;}finally{this.connecting=null;}
   }
-  scheduleReconnect(){this.failures++;const delay=Math.min(30000,1000*2**Math.min(5,this.failures))+Math.floor(Math.random()*500);this.nextConnect=Date.now()+delay;this.wake(delay);}
+  scheduleReconnect(cooldown=null){
+    this.failures++;const delay=cooldown??Math.min(300000,10000*2**Math.min(5,this.failures-1))+Math.floor(Math.random()*1000);
+    this.nextConnect=Date.now()+delay;this.feedStage=cooldown?'cooldown':'retry_wait';
+    if(cooldown){this.sql.exec("INSERT INTO metrics VALUES ('feed_cooldown_until',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",this.nextConnect);this.sql.exec("INSERT INTO metrics VALUES ('feed_cooldown_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",this.feedHandshakeStatus??0);}
+    if(delay<=60000)this.wake(delay); // long waits are handled by the scheduled watchdog
+  }
   ingest(raw){
-    const e=normalize(raw,Date.now(),this.env.PUMP_ONLY!=='false');if(!e)return;this.lastEvent=Date.now();this.failures=0;
+    const e=normalize(raw,Date.now(),this.env.PUMP_ONLY!=='false');if(!e)return;this.lastEvent=Date.now();this.failures=0;this.feedStage='receiving';this.feedError=null;
     const min=finite(this.env.MIN_DEV_BUY_SOL)??0;
     if(e.kind==='launch'&&min>0&&(e.buy===null||e.buy<min))return;
     if(e.sourceMs&&Date.now()-e.sourceMs>int(this.env.MAX_ALERT_AGE_SECONDS,300,30,3600)*1000)return;
@@ -122,7 +159,7 @@ export class Scanner {
     if(this.sock&&((now-this.lastWire>120000)||(now-this.connectedSince>14*60*1000&&now-this.lastEvent>60000))){
       const s=this.sock;this.sock=null;try{s.close();}catch{};this.nextConnect=0;
     }
-    if(!this.sock&&!this.connecting){if(now>=this.nextConnect)this.ctx.waitUntil(this.connect());else this.wake(this.nextConnect-now);}
+    if(!this.sock&&!this.connecting){if(now>=this.nextConnect)this.ctx.waitUntil(this.connect());else if(this.nextConnect-now<=60000)this.wake(this.nextConnect-now);}
     if(now-this.lastCleanup>3600000){
       this.sql.exec("UPDATE events SET state=2 WHERE state=0 AND kind='detail' AND received<?",now-300000);
       this.sql.exec('DELETE FROM events WHERE state<>0 AND received<?',now-7*86400000);this.lastCleanup=now;
@@ -186,7 +223,7 @@ export class Scanner {
       const rows=this.sql.exec('SELECT kind,state,COUNT(*) as count FROM events GROUP BY kind,state').toArray().map(r=>({...r,state:['pending','delivered','expired_or_failed'][r.state]}));
       const lat=this.sql.exec("SELECT latency FROM events WHERE kind='launch' AND state=1 AND latency IS NOT NULL ORDER BY received DESC LIMIT 1000").toArray().map(x=>x.latency).sort((a,b)=>a-b);
       const pct=p=>lat.length?lat[Math.ceil(lat.length*p)-1]:null;
-      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
+      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
     }
     return new Response('Not found',{status:404});
   }
