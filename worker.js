@@ -1,6 +1,7 @@
 // Whisk3y Pump Scanner | read-only, no trading or paid trade-stream methods.
 import { Platform } from './platform.js';
-const VERSION = '1.1.1';
+import { EngineRunner } from './engine-runner.js';
+const VERSION = '1.2.0';
 // Counts SQL rows written (Durable Object free/paid budgets are per row written) so /health shows where writes go.
 function countingSql(raw, owner) {
   owner.rowsWritten = 0; owner.rowsWrittenSince = Date.now();
@@ -89,6 +90,9 @@ export class Scanner {
     // WHISK3Y Blueprint Phase 1 platform, shadow mode. Isolated: any failure here leaves the alerts untouched.
     this.platform=null;this.platformError=null;
     if(env.PLATFORM_ENABLED!=='false'){try{this.platform=new Platform(this.sql,{txn:fn=>ctx.storage.transactionSync(fn)}).init();}catch{this.platformError='init_failed';}}
+    // Phase 2 engines (shadow). ENGINES_ENABLED=false turns them off; they need the platform.
+    this.engines=null;
+    if(this.platform&&env.ENGINES_ENABLED!=='false'){try{this.engines=new EngineRunner({sql:this.sql,platform:this.platform,env}).init();this.platform.onEvent=(e,t)=>this.engines.onEvent(e,t);}catch{this.platformError='engines_init_failed';}}
     const cooldown=this.sql.exec("SELECT key,value FROM metrics WHERE key IN ('feed_cooldown_until','feed_cooldown_status')").toArray();
     this.nextConnect=Math.max(0,cooldown.find(x=>x.key==='feed_cooldown_until')?.value??0);
     if(this.nextConnect>Date.now()){this.feedHandshakeStatus=cooldown.find(x=>x.key==='feed_cooldown_status')?.value??null;this.feedStage='cooldown';this.feedError='provider_cooldown';}
@@ -183,6 +187,7 @@ export class Scanner {
       this.sql.exec('DELETE FROM events WHERE state<>0 AND received<?',now-7*86400000);this.lastCleanup=now;
     }
     this.platformCall(p=>p.flushIfDue(now));
+    if(this.engines&&!this.stepping){this.stepping=true;this.ctx.waitUntil(this.engines.step(now).catch(()=>{this.platformError='engines_step_failed';}).finally(()=>{this.stepping=false;}));}
     if(this.platform&&validHook(this.env.DISCORD_SHADOW_WEBHOOK)&&!this.shadowing){this.shadowing=true;this.ctx.waitUntil(this.platform.deliver({shadow:this.env.DISCORD_SHADOW_WEBHOOK}).catch(()=>{this.platformError='shadow_delivery_failed';}).finally(()=>{this.shadowing=false;}));}
     if(!this.draining){this.draining=true;this.ctx.waitUntil(this.drain().catch(()=>{this.error='delivery_failed';}).finally(()=>{this.draining=false;this.schedulePending();}));}
     if(!this.detailing&&this.detailsEnabled()&&int(this.env.DETAILS_PER_MINUTE,6,0,30)>0){this.detailing=true;this.ctx.waitUntil(this.doDetail().catch(()=>{this.error='enrichment_failed';}).finally(()=>{this.detailing=false;this.schedulePending();}));}
@@ -269,7 +274,7 @@ export class Scanner {
       const rows=this.sql.exec('SELECT kind,state,COUNT(*) as count FROM events GROUP BY kind,state').toArray().map(r=>({...r,state:['pending','delivered','expired_or_failed'][r.state]}));
       const lat=this.sql.exec("SELECT latency FROM events WHERE kind='launch' AND state=1 AND latency IS NOT NULL ORDER BY received DESC LIMIT 1000").toArray().map(x=>x.latency).sort((a,b)=>a-b);
       const pct=p=>lat.length?lat[Math.ceil(lat.length*p)-1]:null;
-      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),discordStatus:this.discordStatus,discordError:this.discordError,lastDiscordAccepted:this.lastDiscordAccepted?ts(this.lastDiscordAccepted):null,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),storageWrites:writeStats(this),platform:this.platform?{...this.platformCall(p=>p.health()),shadowWebhookConfigured:validHook(this.env.DISCORD_SHADOW_WEBHOOK),error:this.platformError}:{enabled:false,error:this.platformError},counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
+      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),discordStatus:this.discordStatus,discordError:this.discordError,lastDiscordAccepted:this.lastDiscordAccepted?ts(this.lastDiscordAccepted):null,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),storageWrites:writeStats(this),engines:this.engines?this.engines.health():{enabled:false},platform:this.platform?{...this.platformCall(p=>p.health()),shadowWebhookConfigured:validHook(this.env.DISCORD_SHADOW_WEBHOOK),error:this.platformError}:{enabled:false,error:this.platformError},counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
     }
     return new Response('Not found',{status:404});
   }

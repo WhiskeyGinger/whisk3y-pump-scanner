@@ -44,6 +44,7 @@ export function fromPumpPortal(raw, ingestMs) {
     sol, tokens, priceSol: sol != null && tokens ? sol / tokens : null,
     mcapSol: num(raw.marketCapSol), curveSol: num(raw.vSolInBondingCurve),
     pool: text(raw.pool, 24).toLowerCase() || null,
+    curveKey: BASE58.test(raw.bondingCurveKey ?? '') ? raw.bondingCurveKey : null,   // optional v1 field (2026-12-13)
     name: kind === 'launch' ? text(raw.name) || null : null, symbol: kind === 'launch' ? text(raw.symbol, 24) || null : null,
     slot: num(raw.slot), signature: SIGNATURE.test(raw.signature ?? '') ? raw.signature : null,
     eventIndex: num(raw.eventIndex ?? raw.event_index),
@@ -70,6 +71,7 @@ export class Platform {
     this.maxBuffer = opts.maxBuffer ?? 500;
     this.retainMs = opts.retainMs ?? 30 * DAY;
     this.fetch = opts.fetch || ((...a) => fetch(...a));
+    this.onEvent = opts.onEvent || null;        // called with each new envelope (Phase 2 runner)
     this.buffer = [];
     this.seen = new Map();          // id -> ingestMs, last 2 h: drops repeats across reconnects
     this.lastFlush = 0;
@@ -102,9 +104,21 @@ export class Platform {
     const e = fromPumpPortal(raw, now);
     if (!e) { this.counts.invalid++; return 'invalid'; }
     if (this.seen.has(e.id)) { this.counts.duplicates++; return 'duplicate'; }
+    return this.keep(e, now);
+  }
+
+  // Events built by other adapters (e.g. GeckoTerminal trades): same envelope, same dedup and storage.
+  record(e, now = Date.now()) {
+    if (!e?.id || !e.kind || !e.mint) { this.counts.invalid++; return 'invalid'; }
+    if (this.seen.has(e.id)) { this.counts.duplicates++; return 'duplicate'; }
+    return this.keep({ v: SCHEMA_VERSION, ...e }, now);
+  }
+
+  keep(e, now) {
     this.seen.set(e.id, now);
     this.buffer.push(e);
     this.counts.ingested++;
+    if (this.onEvent && e.source === 'pumpportal') try { this.onEvent(e, now); } catch { /* the runner never blocks storage */ }
     if (this.buffer.length >= this.maxBuffer) this.flush(now);
     return 'buffered';
   }
