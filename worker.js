@@ -1,6 +1,17 @@
 // Whisk3y Pump Scanner | read-only, no trading or paid trade-stream methods.
 import { Platform } from './platform.js';
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
+// Counts SQL rows written (Durable Object free/paid budgets are per row written) so /health shows where writes go.
+function countingSql(raw, owner) {
+  owner.rowsWritten = 0; owner.rowsWrittenSince = Date.now();
+  return { exec: (...a) => { const c = raw.exec(...a); try { owner.rowsWritten += c.rowsWritten || 0; } catch {} return c; },
+    get databaseSize() { return raw.databaseSize; } };
+}
+function writeStats(o) {
+  const h = Math.max(1 / 60, (Date.now() - o.rowsWrittenSince) / 3600000);
+  return { rowsWritten: o.rowsWritten, since: new Date(o.rowsWrittenSince).toISOString(), perDayEstimate: Math.round(o.rowsWritten / h * 24) };
+}
+
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
 const int = (x,d,min,max) => x == null || x === '' || !Number.isFinite(Number(x)) ? d : Math.max(min,Math.min(max,Math.floor(Number(x))));
@@ -67,7 +78,7 @@ export async function postDiscord(url,embeds){
 const MAX_PENDING=2000, ALARM_MS=30000;
 export class Scanner {
   constructor(ctx,env){
-    this.ctx=ctx;this.env=env;this.sql=ctx.storage.sql;
+    this.ctx=ctx;this.env=env;this.sql=countingSql(ctx.storage.sql,this);
     this.sql.exec('CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, received INTEGER NOT NULL, due INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, latency INTEGER)');
     this.sql.exec('CREATE INDEX IF NOT EXISTS pending_due ON events(kind,due) WHERE state=0');
     this.sql.exec('CREATE INDEX IF NOT EXISTS done_received ON events(received) WHERE state<>0');
@@ -258,7 +269,7 @@ export class Scanner {
       const rows=this.sql.exec('SELECT kind,state,COUNT(*) as count FROM events GROUP BY kind,state').toArray().map(r=>({...r,state:['pending','delivered','expired_or_failed'][r.state]}));
       const lat=this.sql.exec("SELECT latency FROM events WHERE kind='launch' AND state=1 AND latency IS NOT NULL ORDER BY received DESC LIMIT 1000").toArray().map(x=>x.latency).sort((a,b)=>a-b);
       const pct=p=>lat.length?lat[Math.ceil(lat.length*p)-1]:null;
-      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),discordStatus:this.discordStatus,discordError:this.discordError,lastDiscordAccepted:this.lastDiscordAccepted?ts(this.lastDiscordAccepted):null,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),platform:this.platform?{...this.platformCall(p=>p.health()),shadowWebhookConfigured:validHook(this.env.DISCORD_SHADOW_WEBHOOK),error:this.platformError}:{enabled:false,error:this.platformError},counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
+      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),discordStatus:this.discordStatus,discordError:this.discordError,lastDiscordAccepted:this.lastDiscordAccepted?ts(this.lastDiscordAccepted):null,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),storageWrites:writeStats(this),platform:this.platform?{...this.platformCall(p=>p.health()),shadowWebhookConfigured:validHook(this.env.DISCORD_SHADOW_WEBHOOK),error:this.platformError}:{enabled:false,error:this.platformError},counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
     }
     return new Response('Not found',{status:404});
   }

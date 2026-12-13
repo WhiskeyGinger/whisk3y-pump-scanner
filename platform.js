@@ -2,8 +2,8 @@
 // Shadow mode: it records and replays the existing Pump.fun feed. It sends nothing to member channels and never trades.
 //
 // Free-plan budget (Cloudflare Durable Objects free tier: 100,000 SQL rows written per day). Events are stored in
-// batches ("chunks"): one row per flush (every 60 s or 500 events), plus one meta row per flush, plus a registry row
-// per graduation. That is roughly 3,000-4,000 rows a day, however busy the feed is.
+// batches ("chunks"): one row per flush (every 60 s or 500 events), a counters row every 10th flush, plus a registry row
+// per graduation. That is roughly 1,800-2,000 rows a day, however busy the feed is.
 //
 // Tables (all additive, CREATE IF NOT EXISTS; the Durable Object migration tag v1 is unchanged):
 //   p1_chunks   raw normalized events, append-only JSON batches, schema version per chunk (item 006)
@@ -137,7 +137,8 @@ export class Platform {
         for (const e of batch) if (e.kind === 'graduation')
           this.sql.exec('INSERT INTO p1_tokens (mint, graduated_ms, updated_ms) VALUES (?,?,?) ON CONFLICT(mint) DO UPDATE SET graduated_ms=COALESCE(graduated_ms, excluded.graduated_ms), updated_ms=excluded.updated_ms',
             e.mint, e.observedMs ?? e.ingestMs, now);
-        this.sql.exec("INSERT OR REPLACE INTO p1_meta VALUES ('counts', ?)", JSON.stringify({ ...this.counts, chunks: this.counts.chunks + 1 }));
+        if ((this.counts.chunks + 1) % 10 === 1)      // counters saved every 10th batch (~10 min) to save writes
+          this.sql.exec("INSERT OR REPLACE INTO p1_meta VALUES ('counts', ?)", JSON.stringify({ ...this.counts, chunks: this.counts.chunks + 1 }));
       });
       this.counts.chunks++;
       this.buffer = [];

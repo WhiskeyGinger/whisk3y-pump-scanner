@@ -46,7 +46,7 @@ test('health and replay routes include the platform', async () => {
   s.wake = () => {};
   s.platformCall(p => p.ingest({ txType: 'create', mint: MINT, pool: 'pump' }));
   const h = await (await s.fetch(new Request('https://internal/health'))).json();
-  assert.equal(h.version, '1.1.0'); assert.equal(h.platform.mode, 'shadow'); assert.equal(h.platform.shadowWebhookConfigured, false);
+  assert.match(h.version, /^1\.1\.\d+$/); assert.ok(h.storageWrites.rowsWritten >= 0); assert.equal(h.platform.mode, 'shadow'); assert.equal(h.platform.shadowWebhookConfigured, false);
   const r = await (await s.fetch(new Request('https://internal/platform-replay'))).json();
   assert.equal(r.count, 1); assert.equal(r.complete, true); assert.match(r.hash, /^[0-9a-f]{64}$/);
 });
