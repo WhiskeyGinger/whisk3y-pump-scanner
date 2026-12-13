@@ -1,5 +1,6 @@
 // Whisk3y Pump Scanner | read-only, no trading or paid trade-stream methods.
-const VERSION = '1.0.3';
+import { Platform } from './platform.js';
+const VERSION = '1.1.0';
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
 const int = (x,d,min,max) => x == null || x === '' || !Number.isFinite(Number(x)) ? d : Math.max(min,Math.min(max,Math.floor(Number(x))));
@@ -74,10 +75,14 @@ export class Scanner {
     this.sql.exec('CREATE TABLE IF NOT EXISTS metrics (key TEXT PRIMARY KEY, value INTEGER NOT NULL)');
     this.sock=null;this.connecting=null;this.draining=false;this.detailing=false;this.nextConnect=0;this.failures=0;this.lastWire=0;this.lastEvent=0;this.connectedSince=0;this.detailWindow=0;this.detailCount=0;this.hookReady=new Map();this.timer=null;this.timerAt=0;this.lastCleanup=0;this.error=null;
     this.discordStatus=null;this.discordError=null;this.lastDiscordAccepted=null;this.feedStage='idle';this.feedError=null;this.feedHandshakeStatus=null;this.lastConnectAttempt=0;this.lastFeedCloseCode=null;
+    // WHISK3Y Blueprint Phase 1 platform, shadow mode. Isolated: any failure here leaves the alerts untouched.
+    this.platform=null;this.platformError=null;
+    if(env.PLATFORM_ENABLED!=='false'){try{this.platform=new Platform(this.sql,{txn:fn=>ctx.storage.transactionSync(fn)}).init();}catch{this.platformError='init_failed';}}
     const cooldown=this.sql.exec("SELECT key,value FROM metrics WHERE key IN ('feed_cooldown_until','feed_cooldown_status')").toArray();
     this.nextConnect=Math.max(0,cooldown.find(x=>x.key==='feed_cooldown_until')?.value??0);
     if(this.nextConnect>Date.now()){this.feedHandshakeStatus=cooldown.find(x=>x.key==='feed_cooldown_status')?.value??null;this.feedStage='cooldown';this.feedError='provider_cooldown';}
   }
+  platformCall(fn){if(!this.platform)return;try{return fn(this.platform);}catch{this.platformError='platform_call_failed';}}
   metric(k,n=1){this.sql.exec('INSERT INTO metrics VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=value+excluded.value',k,n);}
   async watchdog(){const at=await this.ctx.storage.getAlarm();if(at===null||at>Date.now()+ALARM_MS)await this.ctx.storage.setAlarm(Date.now()+ALARM_MS);}
   wake(ms=0){
@@ -114,14 +119,15 @@ export class Scanner {
             this.sock=null;try{ws.close(1000,'Subscription rejected');}catch{}
             this.scheduleReconnect(3600000);break;
           }
+          this.platformCall(p=>p.ingest(raw));
           this.ingest(raw);
         }}catch{this.error='message_parse_failed';}});
-        const lost=(ev)=>{if(this.sock!==ws)return;this.sock=null;this.lastFeedCloseCode=Number.isInteger(ev?.code)?ev.code:null;this.feedError='socket_'+(this.lastFeedCloseCode??'error');this.error=this.feedError;try{ws.close();}catch{};this.scheduleReconnect(this.lastFeedCloseCode===1008?3600000:null);};
+        const lost=(ev)=>{if(this.sock!==ws)return;this.sock=null;this.platformCall(p=>p.disconnected());this.lastFeedCloseCode=Number.isInteger(ev?.code)?ev.code:null;this.feedError='socket_'+(this.lastFeedCloseCode??'error');this.error=this.feedError;try{ws.close();}catch{};this.scheduleReconnect(this.lastFeedCloseCode===1008?3600000:null);};
         ws.addEventListener('close',lost);ws.addEventListener('error',lost);
         ws.accept();
         this.feedStage='subscribing';
         ws.send(JSON.stringify({method:'subscribeNewToken'}));ws.send(JSON.stringify({method:'subscribeMigration'}));
-        this.feedStage='connected';this.feedError=null;this.error=null;this.nextConnect=0;
+        this.feedStage='connected';this.feedError=null;this.error=null;this.nextConnect=0;this.platformCall(p=>p.connected());
       }catch(err){
         const stage=this.feedStage;
         if(this.sock){const ws=this.sock;this.sock=null;try{ws.close();}catch{}}
@@ -136,6 +142,7 @@ export class Scanner {
     this.connecting=run();try{await this.connecting;}finally{this.connecting=null;}
   }
   scheduleReconnect(cooldown=null){
+    this.platformCall(p=>p.disconnected());
     this.failures++;const delay=cooldown??Math.min(300000,10000*2**Math.min(5,this.failures-1))+Math.floor(Math.random()*1000);
     this.nextConnect=Date.now()+delay;this.feedStage=cooldown?'cooldown':'retry_wait';
     if(cooldown){this.sql.exec("INSERT INTO metrics VALUES ('feed_cooldown_until',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",this.nextConnect);this.sql.exec("INSERT INTO metrics VALUES ('feed_cooldown_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",this.feedHandshakeStatus??0);}
@@ -164,6 +171,8 @@ export class Scanner {
       this.sql.exec("UPDATE events SET state=2 WHERE state=0 AND kind='detail' AND received<?",now-300000);
       this.sql.exec('DELETE FROM events WHERE state<>0 AND received<?',now-7*86400000);this.lastCleanup=now;
     }
+    this.platformCall(p=>p.flushIfDue(now));
+    if(this.platform&&validHook(this.env.DISCORD_SHADOW_WEBHOOK)&&!this.shadowing){this.shadowing=true;this.ctx.waitUntil(this.platform.deliver({shadow:this.env.DISCORD_SHADOW_WEBHOOK}).catch(()=>{this.platformError='shadow_delivery_failed';}).finally(()=>{this.shadowing=false;}));}
     if(!this.draining){this.draining=true;this.ctx.waitUntil(this.drain().catch(()=>{this.error='delivery_failed';}).finally(()=>{this.draining=false;this.schedulePending();}));}
     if(!this.detailing&&this.detailsEnabled()&&int(this.env.DETAILS_PER_MINUTE,6,0,30)>0){this.detailing=true;this.ctx.waitUntil(this.doDetail().catch(()=>{this.error='enrichment_failed';}).finally(()=>{this.detailing=false;this.schedulePending();}));}
   }
@@ -233,6 +242,14 @@ export class Scanner {
   async fetch(req){
     const path=new URL(req.url).pathname;
     if(path==='/tick'){await this.tick();return Response.json({ok:true});}
+    if(path==='/platform-replay'&&req.method==='GET'){
+      if(!this.platform)return Response.json({enabled:false,error:this.platformError},{status:503});
+      const q=new URL(req.url).searchParams,now=Date.now();
+      const to=Math.min(now,Number(q.get('to'))||now),from=Math.max(to-3600000,Number(q.get('from'))||to-600000);
+      this.platformCall(p=>p.flush(now));
+      const r=await this.platform.replay(from,to);
+      return Response.json({from:ts(from),to:ts(to),count:r.count,kinds:r.kinds,complete:r.complete,gaps:r.gaps,hash:r.hash},{headers:{'cache-control':'no-store'}});
+    }
     if(path==='/alpha-feed'&&req.method==='GET'){
       const q=new URL(req.url).searchParams.get('since');
       return Response.json(this.alphaFeed(q===null?NaN:Number(q)),{headers:{'cache-control':'no-store'}});
@@ -241,7 +258,7 @@ export class Scanner {
       const rows=this.sql.exec('SELECT kind,state,COUNT(*) as count FROM events GROUP BY kind,state').toArray().map(r=>({...r,state:['pending','delivered','expired_or_failed'][r.state]}));
       const lat=this.sql.exec("SELECT latency FROM events WHERE kind='launch' AND state=1 AND latency IS NOT NULL ORDER BY received DESC LIMIT 1000").toArray().map(x=>x.latency).sort((a,b)=>a-b);
       const pct=p=>lat.length?lat[Math.ceil(lat.length*p)-1]:null;
-      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),discordStatus:this.discordStatus,discordError:this.discordError,lastDiscordAccepted:this.lastDiscordAccepted?ts(this.lastDiscordAccepted):null,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
+      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),discordStatus:this.discordStatus,discordError:this.discordError,lastDiscordAccepted:this.lastDiscordAccepted?ts(this.lastDiscordAccepted):null,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),platform:this.platform?{...this.platformCall(p=>p.health()),shadowWebhookConfigured:validHook(this.env.DISCORD_SHADOW_WEBHOOK),error:this.platformError}:{enabled:false,error:this.platformError},counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
     }
     return new Response('Not found',{status:404});
   }
@@ -253,6 +270,10 @@ export default {
     if(path==='/'||path==='/health'){
       if(env.ADMIN_TOKEN&&req.headers.get('authorization')!=='Bearer '+env.ADMIN_TOKEN)return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,diagnostics:'protected'});
       return stub(env).fetch('https://internal/health');
+    }
+    if(path==='/platform/replay'&&req.method==='GET'){
+      if(env.ADMIN_TOKEN&&req.headers.get('authorization')!=='Bearer '+env.ADMIN_TOKEN)return new Response('Not found',{status:404});
+      return stub(env).fetch('https://internal/platform-replay'+new URL(req.url).search);
     }
     if(path==='/start'&&req.method==='POST'&&env.ADMIN_TOKEN&&req.headers.get('authorization')==='Bearer '+env.ADMIN_TOKEN)return stub(env).fetch('https://internal/tick');
     return new Response('Not found',{status:404});
