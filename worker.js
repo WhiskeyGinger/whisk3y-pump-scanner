@@ -1,7 +1,7 @@
 // Whisk3y Pump Scanner | read-only, no trading or paid trade-stream methods.
 import { Platform } from './platform.js';
 import { EngineRunner } from './engine-runner.js';
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 // Counts SQL rows written (Durable Object free/paid budgets are per row written) so /health shows where writes go.
 function countingSql(raw, owner) {
   owner.rowsWritten = 0; owner.rowsWrittenSince = Date.now();

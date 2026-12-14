@@ -108,3 +108,26 @@ test('creator history rebuilt from stored launches and graduations', () => {
   const r = new EngineRunner({ sql: s, platform, env: {}, fetch: async () => res({}) }).init(T0 + 300);
   assert.equal(E.creatorRep(r.creators.get(DEV)).label, 'proven'); assert.equal(r.creators.get(DEV).graduated, 2);
 });
+
+test('Gecko 429 falls back to batched RPC and records a HOLD without trade history', async () => {
+  const {s,runner,now,f}=world();
+  let batches=0;
+  runner.fetch=async (url,init)=>{
+    if(url.includes('geckoterminal')) return res({},429);
+    if(init?.body && JSON.parse(init.body).method==='getMultipleAccounts') {
+      batches++; return res({result:{value:[{owner:E.PUMP_PROGRAM,data:[curveB64(450_000_000),'base64']}]}});
+    }
+    return f(url,init);
+  };
+  await runner.step(now);
+  assert.equal(batches,1); assert.equal(runner.counts.evaluations,1);
+  const snap=JSON.parse(s.exec('SELECT features FROM p1_snapshots').one().features);
+  assert.equal(snap.sources.screen,'solana_rpc'); assert.equal(snap.security.status,'HOLD');
+  assert.equal(snap.discovery.status,'HOLD'); assert.equal(snap.wallet.freshShare,null);
+});
+
+test('RPC fallback rejects wrong account owner', async()=>{
+  const {runner,now}=world();
+  runner.fetch=async(url,init)=>url.includes('geckoterminal')?res({},429):res({result:{value:[{owner:E.TOKEN_PROGRAM,data:[curveB64(450_000_000),'base64']}]}});
+  await runner.step(now); assert.equal(runner.counts.evaluations,0);
+});

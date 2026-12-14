@@ -48,3 +48,9 @@ stored in `p1_snapshots`; summaries go **only** to `DISCORD_SHADOW_WEBHOOK`. Tur
   breaker and p50/p95 latency in `/health → engines.providers`. Without `SOLANA_RPC_URL` every holder, authority and
   curve check holds.
 - Tests: `npm test` (34 tests, incl. the blueprint's page-7 cases).
+
+## v1.2.1 — Phase 2 RPC screening fallback
+
+When GeckoTerminal fails, screen up to 100 known, non-migrated curve accounts per getMultipleAccounts request. Only accounts owned by the configured Pump program enter the fallback queue. Missing USD prices, trade history and sell quotes remain HOLD; no new trade subscription or member alert is introduced. Graduated pool discovery still requires indexed data. RPC transaction-history decoding is not included in this patch. The existing RPC budget is process-local and does not cover legacy enrichment; it is not a hard account-wide spending cap.
+
+Deploy by replacing worker.js and engine-runner.js, adding the updated engine-runner.test.mjs and README.md, and running npm test on Node 22 before merging. Keep existing secrets and migration tag. Verify /health version 1.2.1, engines.counts.evaluations and shadow delivery. Roll back by reverting the commit or disable ENGINES_ENABLED. No live verification performed locally.

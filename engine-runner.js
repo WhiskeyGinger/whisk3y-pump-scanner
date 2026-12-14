@@ -106,19 +106,20 @@ export class EngineRunner {
 
   async screen(now) {
     // Graduated coins first need their pool address (one call each, cached).
-    const needPool = [...this.watch.values()].find(w => w.migratedMs && !w.pool && !w.poolTried);
+    const needPool = [...this.watch.values()].find(w => w.migratedMs && !w.pool && !w.poolTried && now - (w.poolAttemptAt || 0) >= 5 * MIN);
     if (needPool) {
-      needPool.poolTried = true;
+      needPool.poolTried = true; needPool.poolAttemptAt = now;
       const r = await this.gecko.call(this.fetch, `${GT}/tokens/${needPool.mint}/pools?page=1`, {}, { now });
       if (r.ok) { const p = (r.body.data || []).filter(x => (x.relationships?.dex?.data?.id || '') !== 'pump-fun').sort((a, b) => num(b.attributes?.reserve_in_usd) - num(a.attributes?.reserve_in_usd))[0];
         if (p) { needPool.pool = p.attributes.address; needPool.poolDex = p.relationships?.dex?.data?.id; } }
+      if (!needPool.pool) { needPool.poolTried = false; await this.screenRpc(now); }
       return;
     }
     const due = [...this.watch.values()].filter(w => w.pool && (now - (w.migratedMs ?? w.launchMs)) >= 2 * MIN && now - (w.screenedAt || 0) >= 2 * MIN)
       .sort((a, b) => (a.screenedAt || 0) - (b.screenedAt || 0)).slice(0, 30);
-    if (!due.length) return;
+    if (!due.length) { await this.screenRpc(now); return; }
     const r = await this.gecko.call(this.fetch, `${GT}/pools/multi/${due.map(w => w.pool).join(',')}`, {}, { now });
-    if (!r.ok) return;
+    if (!r.ok) { await this.screenRpc(now); return; }
     const byPool = new Map((r.body.data || []).map(p => [p.attributes?.address, p.attributes]));
     for (const w of due) {
       w.screenedAt = now;
@@ -140,6 +141,29 @@ export class EngineRunner {
       if (!d.fails.length && now - (w.evaluatedAt || 0) >= 5 * MIN && !this.queue.includes(w.mint)) { this.queue.push(w.mint); this.counts.candidates++; }
     }
     if (this.queue.length > 40) this.queue.splice(0, this.queue.length - 40);
+  }
+
+  // Independent, bounded curve screening. Missing market/trade data remains unknown.
+  async screenRpc(now) {
+    if (!this.rpcUrl) return;
+    const due = [...this.watch.values()].filter(w => !w.migratedMs && w.curveKey &&
+      now - w.launchMs >= 2 * MIN && now - (w.screenedAt || 0) >= 2 * MIN)
+      .sort((a,b) => (a.screenedAt || 0) - (b.screenedAt || 0)).slice(0, 100);
+    if (!due.length) return;
+    const r = await this.rpcCall('getMultipleAccounts', [due.map(w => w.curveKey), {encoding:'base64', commitment:'confirmed'}], 1, now);
+    if (!Array.isArray(r?.value) || r.value.length !== due.length) return;
+    for (const [i,w] of due.entries()) {
+      w.screenedAt = now;
+      const a = r.value[i];
+      const curve = a?.owner === E.PUMP_PROGRAM ? E.decodeCurve(a.data?.[0]) : null;
+      if (!curve) continue;
+      this.counts.screened++;
+      w.screen = {at:now, source:'solana_rpc', priceSol:curve.priceSol, curveEst:curve.progress};
+      const stage = E.stageOf({curve});
+      if (['new','finalStretch'].includes(stage) && now - (w.evaluatedAt || 0) >= 5 * MIN && !this.queue.includes(w.mint) && this.queue.length < 40) {
+        this.queue.push(w.mint); this.counts.candidates++;
+      }
+    }
   }
 
   async rpcCall(method, params, units, now) {
@@ -182,15 +206,16 @@ export class EngineRunner {
       const fresh = [];
       let known = 0;
       for (const b of recentBuyers) { const s = await this.rpcCall('getSignaturesForAddress', [b, { limit: E.WALLET_RULES.freshMaxTxs + 1 }], 1, now); if (Array.isArray(s)) { known++; if (s.length <= E.WALLET_RULES.freshMaxTxs) fresh.push(b); } }
-      if (known === recentBuyers.length) freshShare = conc.shareOf(fresh);
+      if (recentBuyers.length && known === recentBuyers.length) freshShare = conc.shareOf(fresh);
     }
     // Sell simulation (~$25 paper size) through Jupiter.
     let exec = null;
     const priceUsd = w.screen?.priceUsd;
     if (priceUsd > 0) {
       const amount = BigInt(Math.max(1, Math.round(25 / priceUsd * 1e6)));
+      const quoteStarted = Date.now();
       const q = await this.jup.call(this.fetch, `${JUP}?inputMint=${mint}&outputMint=${E.WSOL}&amount=${amount}&slippageBps=500`, {}, { now });
-      exec = E.execution(q.ok ? q.body : null, stage || (w.migratedMs ? 'graduated' : 'new'), q.ok ? Date.now() - now : 0);
+      exec = E.execution(q.ok ? q.body : null, stage || (w.migratedMs ? 'graduated' : 'new'), q.ok ? Date.now() - quoteStarted : 0);
     } else exec = E.execution(null);
     // Engines.
     const coversLaunch = !w.migratedMs && trades.length > 0 && trades.length < 300 && trades[0].t <= w.launchMs + 15_000;
@@ -202,6 +227,7 @@ export class EngineRunner {
     const creator = E.creatorRep(this.creators.get(w.creator));
     const auth = E.authorities(mintInfo);
     const security = E.securityGate({ conc, launch, clusterShare, auth, manip, creator, exec });
+    if (!tr.ok) { security.missing.push("trade history unavailable"); if (security.status === "PASS") security.status = "HOLD"; }
     const ageMin = (now - (w.migratedMs ?? w.launchMs)) / MIN;
     const firstT = trades[0]?.t;
     const disc = E.discovery({ stage, ageMin, mcapUsd: w.screen?.mcapUsd, curve: curve?.progress ?? null, holders: conc?.holders ?? null,
@@ -214,7 +240,7 @@ export class EngineRunner {
     const features = { stage, ageMin: +ageMin.toFixed(2), discovery: disc, security, wallet, momentum: { '1m': mom['1m'], '5m': mom['5m'], holderGrowth: mom.holderGrowth, breakoutConfirmed: mom.breakoutConfirmed },
       concentration: conc && { holders: conc.holders, top10: conc.top10, largest: conc.largest, dev: conc.dev, denominator: conc.denominator }, launch: launch.known ? { bundle: launch.bundle, sniper: launch.sniper, insider: launch.insider } : { known: false },
       clusterShare, clusterEvidence: cl.evidence.slice(0, 5), manipulation: manip.flags, creator, authorities: auth, execution: exec, trades: trades.length, curve: curve && { progress: curve.progress, complete: curve.complete },
-      sources: { trades: tr.ok, rpc: Boolean(this.rpcUrl), holders: Boolean(holders), quote: exec?.status !== 'HOLD' } };
+      sources: { screen: w.screen?.source || "geckoterminal", trades: tr.ok, rpc: Boolean(this.rpcUrl), holders: Boolean(holders), quote: exec?.status !== 'HOLD' } };
     try { this.sql.exec('INSERT OR REPLACE INTO p1_snapshots VALUES (?,?,?,?,?)', mint, stage || 'unknown', now, E.RULES_VERSION, JSON.stringify(features)); } catch { this.lastError = 'snapshot_write_failed'; }
     // Security overrides everything: rejected coins stay in the snapshots only.
     if (security.status !== 'REJECT' && !disc.fails.length) this.shadow(w, features, now);
