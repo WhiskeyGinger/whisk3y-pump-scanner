@@ -131,3 +131,43 @@ test('RPC fallback rejects wrong account owner', async()=>{
   runner.fetch=async(url,init)=>url.includes('geckoterminal')?res({},429):res({result:{value:[{owner:E.TOKEN_PROGRAM,data:[curveB64(450_000_000),'base64']}]}});
   await runner.step(now); assert.equal(runner.counts.evaluations,0);
 });
+
+test('RPC budget survives runner restart and resets at UTC midnight', async()=>{
+  const {s,platform,runner}=world();
+  runner.rpc.dailyBudget=3;
+  runner.fetch=async()=>res({result:123});
+  assert.equal(await runner.rpcCall('test',[],2,T0),123);
+  const next=new EngineRunner({sql:s,platform,env:{SOLANA_RPC_URL:'https://rpc.example',RPC_DAILY_CREDITS:'3'},fetch:runner.fetch}).init(T0);
+  assert.equal(await next.rpcCall('test',[],2,T0),null);
+  assert.equal(next.health(T0).rpcReservedToday,2);
+  assert.equal(await next.rpcCall('test',[],2,T0+86400000),123);
+});
+test('evaluation pacing preserves queued candidates',async()=>{
+  const {runner,now}=world();
+  runner.lastEvaluation=now-1000; runner.lastScreen=now; runner.queue.push(MINT);
+  await runner.step(now); assert.equal(runner.queue.length,1); assert.equal(runner.counts.evaluations,0);
+});
+test('rejection reasons appear in health',async()=>{
+  const {runner,now}=world({top:80e6}); await runner.step(now);
+  assert.ok(Object.keys(runner.health(now).rejectionDiagnostics).some(k=>k.startsWith('security_fail:')));
+});
+
+test('429 honors retry-after and persists restart cooldown', async () => {
+  const sql=sqlite(), now=T0; sql.exec('CREATE TABLE p1_chunks(id INTEGER,last_ms INTEGER,body TEXT)');
+  const r=new EngineRunner({sql,platform:null}).init(now);
+  let requests=0;
+  await r.gecko.call(async()=>{requests++;return {...res({},429),headers:new Headers({'retry-after':'600'})}},'https://example.invalid',{}, {now});
+  assert.equal(r.gecko.openUntil,now+600000);
+  const after=new EngineRunner({sql,platform:null}).init(now+1000);
+  const response=await after.gecko.call(async()=>{requests++;return res({})},'https://example.invalid',{}, {now:now+1000});
+  assert.equal(response.skipped,true);assert.equal(requests,1);
+  assert.equal(after.gecko.allowed(now+600000),true);
+});
+test('evaluation pacing survives restart', async () => {
+  const sql=sqlite(); sql.exec('CREATE TABLE p1_chunks(id INTEGER,last_ms INTEGER,body TEXT)'); const a=new EngineRunner({sql,platform:null}).init(T0);
+  a.watch.set(MINT,{launchMs:T0});a.queue.push(MINT);a.lastScreen=T0;a.evaluate=async()=>{};
+  await a.step(T0);const b=new EngineRunner({sql,platform:null}).init(T0+1000);
+  b.watch.set(MINT,{launchMs:T0});b.queue.push(MINT);b.lastScreen=T0+1000;
+  let n=0;b.evaluate=async()=>{n++};await b.step(T0+1000);
+  assert.equal(n,0);assert.equal(b.queue.length,1);
+});

@@ -54,3 +54,20 @@ stored in `p1_snapshots`; summaries go **only** to `DISCORD_SHADOW_WEBHOOK`. Tur
 When GeckoTerminal fails, screen up to 100 known, non-migrated curve accounts per getMultipleAccounts request. Only accounts owned by the configured Pump program enter the fallback queue. Missing USD prices, trade history and sell quotes remain HOLD; no new trade subscription or member alert is introduced. Graduated pool discovery still requires indexed data. RPC transaction-history decoding is not included in this patch. The existing RPC budget is process-local and does not cover legacy enrichment; it is not a hard account-wide spending cap.
 
 Deploy by replacing worker.js and engine-runner.js, adding the updated engine-runner.test.mjs and README.md, and running npm test on Node 22 before merging. Keep existing secrets and migration tag. Verify /health version 1.2.1, engines.counts.evaluations and shadow delivery. Roll back by reverting the commit or disable ENGINES_ENABLED. No live verification performed locally.
+
+## v1.2.2 reliability patch (shadow)
+
+- Persistent UTC daily RPC reservations in additive SQLite table `p2_rpc_budget`; reserves before requests and fails closed if storage fails. This is a local estimated-unit budget, not account-wide billing enforcement. Usage before upgrade is not imported.
+- Full evaluation pacing: one per three minutes per running instance. RPC curve rescreening: five minutes, or two for final-stretch candidates. These are conservative initial settings, not validated optimal frequencies.
+- Health adds `rpcReservedToday`, `evaluationIntervalSeconds` and top 30 normalized `rejectionDiagnostics` counters (since instance start). JSON-RPC response errors are counted.
+- Still pending: independent transaction decoding, verified graduated pool fallback, persistent pacing, and validation of security gates. Keep shadow mode; no new subscriptions or member alerts.
+- Deploy by replacing worker.js, engine-runner.js, engine-runner.test.mjs and README.md on main. Preserve secrets and existing Durable Object. Verify health version and counters. Roll back via previous Cloudflare version if necessary.
+
+## v1.2.3 — restart-safe rate-limit and evaluation pacing (shadow only)
+
+- Honors a valid Retry-After seconds/date header on HTTP 429, with a two-minute minimum; cooldown is stored in additive p2_runtime so it survives Worker restarts.
+- Persists the last scheduled full evaluation in p2_runtime; keeps the three-minute evaluation interval across restarts.
+- Prevents redirect following for Phase 2 provider requests; normalizes evaluation errors instead of exposing raw upstream exception text. Health includes provider backoffUntil.
+- Retains v1.2.2 persistent RPC budget and existing alert path; no new subscriptions or additional providers. Cooldown storage failure is reported and the in-memory cooldown remains in effect; persistent minute rate accounting and account-wide budget enforcement are not implemented.
+- Deploy only worker.js, engine-runner.js, engine-runner.test.mjs and README.md over existing Phase 2 repository. Do not overwrite existing Wrangler config, secrets or Durable Object migration tags. Run npm test first. The test suite was run against restored local source, not the live Cloudflare Worker.
+- Verify /health version 1.2.3; inspect feedConnected, discordStatus, engines.rpcReservedToday and providers.*.backoffUntil. If unavailable or failing, roll back to the previous working deployment. Leave paid features disabled and shadow alerts private. Caller Intelligence, transaction decoding, historical and live caller collection, and graduated fallback remain separate pending milestones.
