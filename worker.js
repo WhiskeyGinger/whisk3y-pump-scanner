@@ -1,7 +1,7 @@
 // Whisk3y Pump Scanner | read-only, no trading or paid trade-stream methods.
 import { Platform } from './platform.js';
 import { EngineRunner } from './engine-runner.js';
-const VERSION = '1.2.3';
+const VERSION = '1.2.4';
 // Counts SQL rows written (Durable Object free/paid budgets are per row written) so /health shows where writes go.
 function countingSql(raw, owner) {
   owner.rowsWritten = 0; owner.rowsWrittenSince = Date.now();
@@ -76,7 +76,7 @@ export async function postDiscord(url,embeds){
     return {permanent:r.status>=300&&r.status<500,status:r.status,retry:r.status>=500,error:'http_'+r.status};
   }catch(err){const m=String(err?.message??'');const tag=/timeout|timed out|abort/i.test(m)?'timeout_or_abort':/redirect/i.test(m)?'redirect_configuration':/network|connection|disconnected|fetch/i.test(m)?'network':'runtime_exception';return {retry:true,status:0,error:tag};}
 }
-const MAX_PENDING=2000, ALARM_MS=30000;
+const MAX_PENDING=2000, ALARM_MS=30000, HANDSHAKE_MS=20000, BAN_WAIT_MS=65*60000;
 export class Scanner {
   constructor(ctx,env){
     this.ctx=ctx;this.env=env;this.sql=countingSql(ctx.storage.sql,this);
@@ -93,7 +93,9 @@ export class Scanner {
     // Phase 2 engines (shadow). ENGINES_ENABLED=false turns them off; they need the platform.
     this.engines=null;
     if(this.platform&&env.ENGINES_ENABLED!=='false'){try{this.engines=new EngineRunner({sql:this.sql,platform:this.platform,env}).init();this.platform.onEvent=(e,t)=>this.engines.onEvent(e,t);}catch{this.platformError='engines_init_failed';}}
-    const cooldown=this.sql.exec("SELECT key,value FROM metrics WHERE key IN ('feed_cooldown_until','feed_cooldown_status')").toArray();
+    const cooldown=this.sql.exec("SELECT key,value FROM metrics WHERE key IN ('feed_cooldown_until','feed_cooldown_status','feed_failures')").toArray();
+    // Kept across restarts: without it every restart began again at zero and dialled at once, which PumpPortal answers with a timed ban.
+    this.failures=Math.max(0,cooldown.find(x=>x.key==='feed_failures')?.value??0);
     this.nextConnect=Math.max(0,cooldown.find(x=>x.key==='feed_cooldown_until')?.value??0);
     if(this.nextConnect>Date.now()){this.feedHandshakeStatus=cooldown.find(x=>x.key==='feed_cooldown_status')?.value??null;this.feedStage='cooldown';this.feedError='provider_cooldown';}
   }
@@ -116,7 +118,11 @@ export class Scanner {
         const suffix=this.env.PUMPPORTAL_API_KEY?'?api-key='+encodeURIComponent(this.env.PUMPPORTAL_API_KEY):'';
         // Cloudflare's documented WebSocket upgrade path. No AbortSignal or
         // redirect-following: retain the handshake status and never forward a key.
-        const r=await fetch('https://pumpportal.fun/api/data'+suffix,{headers:{Upgrade:'websocket'},redirect:'manual'});
+        // A handshake that is never answered used to leave the scanner waiting forever (Dec 21 outage), so it gives up after 20 s.
+        const dial=fetch('https://pumpportal.fun/api/data'+suffix,{headers:{Upgrade:'websocket'},redirect:'manual'});
+        let late=false,timer;
+        dial.then(x=>{if(late&&x.webSocket){try{x.webSocket.accept();x.webSocket.close(1000,'Too late');}catch{}}},()=>{});
+        const r=await Promise.race([dial,new Promise((_,no)=>{timer=setTimeout(()=>{late=true;no(new Error('timeout'));},this.handshakeMs??HANDSHAKE_MS);})]).finally(()=>clearTimeout(timer));
         this.feedHandshakeStatus=r.status;
         const ws=r.webSocket;
         if(!ws||r.status!==101){
@@ -151,20 +157,24 @@ export class Scanner {
         this.feedError=stage+'_'+tag;this.error=this.feedError;
         const status=msg.match(/(?:status(?: code)?|response|HTTP)\s*[:=]?\s*(401|403|429)\b/i);
         if(status)this.feedHandshakeStatus=Number(status[1]);
-        this.scheduleReconnect(status?3600000:null);
+        this.scheduleReconnect(status?3600000:null,tag==='timeout'&&stage==='handshake');
       }
     };
     this.connecting=run();try{await this.connecting;}finally{this.connecting=null;}
   }
-  scheduleReconnect(cooldown=null){
+  setMetric(k,v){this.sql.exec('INSERT INTO metrics VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',k,v);}
+  scheduleReconnect(cooldown=null,silent=false){
+    // Three unanswered handshakes in a row look like PumpPortal's ban, which ends after an hour without attempts: stay quiet for 65 minutes, then try again.
+    if(silent&&cooldown===null&&this.failures>=2)cooldown=BAN_WAIT_MS;
     this.platformCall(p=>p.disconnected());
-    this.failures++;const delay=cooldown??Math.min(300000,10000*2**Math.min(5,this.failures-1))+Math.floor(Math.random()*1000);
+    this.failures++;this.setMetric('feed_failures',Math.min(1000,this.failures));const delay=cooldown??Math.min(300000,10000*2**Math.min(5,this.failures-1))+Math.floor(Math.random()*1000);
     this.nextConnect=Date.now()+delay;this.feedStage=cooldown?'cooldown':'retry_wait';
-    if(cooldown){this.sql.exec("INSERT INTO metrics VALUES ('feed_cooldown_until',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",this.nextConnect);this.sql.exec("INSERT INTO metrics VALUES ('feed_cooldown_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",this.feedHandshakeStatus??0);}
+    this.setMetric('feed_cooldown_until',this.nextConnect); // short waits too, so a restart keeps them
+    if(cooldown){this.sql.exec("INSERT INTO metrics VALUES ('feed_cooldown_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",this.feedHandshakeStatus??0);}
     if(delay<=60000)this.wake(delay); // long waits are handled by the scheduled watchdog
   }
   ingest(raw){
-    const e=normalize(raw,Date.now(),this.env.PUMP_ONLY!=='false');if(!e)return;this.lastEvent=Date.now();this.failures=0;this.feedStage='receiving';this.feedError=null;
+    const e=normalize(raw,Date.now(),this.env.PUMP_ONLY!=='false');if(!e)return;this.lastEvent=Date.now();if(this.failures){this.failures=0;this.setMetric('feed_failures',0);}this.feedStage='receiving';this.feedError=null;
     const min=finite(this.env.MIN_DEV_BUY_SOL)??0;
     if(e.kind==='launch'&&min>0&&(e.buy===null||e.buy<min))return;
     if(e.sourceMs&&Date.now()-e.sourceMs>int(this.env.MAX_ALERT_AGE_SECONDS,300,30,3600)*1000)return;
