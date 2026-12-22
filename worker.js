@@ -1,7 +1,7 @@
 // Whisk3y Pump Scanner | read-only, no trading or paid trade-stream methods.
 import { Platform } from './platform.js';
 import { EngineRunner } from './engine-runner.js';
-const VERSION = '1.2.4';
+const VERSION = '1.2.5';
 // Counts SQL rows written (Durable Object free/paid budgets are per row written) so /health shows where writes go.
 function countingSql(raw, owner) {
   owner.rowsWritten = 0; owner.rowsWrittenSince = Date.now();
@@ -113,7 +113,7 @@ export class Scanner {
   async connect(){
     if(this.sock?.readyState===1||this.connecting||Date.now()<this.nextConnect||!this.enabled())return;
     const run=async()=>{
-      this.lastConnectAttempt=Date.now();this.feedStage='handshake';this.feedHandshakeStatus=null;
+      this.lastConnectAttempt=Date.now();this.setMetric('last_dial',this.lastConnectAttempt);this.setMetric('last_dial_result',0);this.feedStage='handshake';this.feedHandshakeStatus=null;
       try{
         const suffix=this.env.PUMPPORTAL_API_KEY?'?api-key='+encodeURIComponent(this.env.PUMPPORTAL_API_KEY):'';
         // Cloudflare's documented WebSocket upgrade path. No AbortSignal or
@@ -148,7 +148,7 @@ export class Scanner {
         ws.accept();
         this.feedStage='subscribing';
         ws.send(JSON.stringify({method:'subscribeNewToken'}));ws.send(JSON.stringify({method:'subscribeMigration'}));
-        this.feedStage='connected';this.feedError=null;this.error=null;this.nextConnect=0;this.platformCall(p=>p.connected());
+        this.setMetric('last_dial_result',1);this.feedStage='connected';this.feedError=null;this.error=null;this.nextConnect=0;this.platformCall(p=>p.connected());
       }catch(err){
         const stage=this.feedStage;
         if(this.sock){const ws=this.sock;this.sock=null;try{ws.close();}catch{}}
@@ -162,12 +162,15 @@ export class Scanner {
     };
     this.connecting=run();try{await this.connecting;}finally{this.connecting=null;}
   }
+  // Survives restarts, so /health can tell a feed that never connects from an object that keeps being restarted.
+  saved(){const m=Object.fromEntries(this.sql.exec("SELECT key,value FROM metrics WHERE key IN ('last_tick','last_dial','last_dial_result','feed_failures')").toArray().map(x=>[x.key,x.value]));
+    return {lastTick:m.last_tick?ts(m.last_tick):null,lastDial:m.last_dial?ts(m.last_dial):null,lastDialResult:m.last_dial===undefined?null:['no_answer_recorded','connected','failed'][m.last_dial_result]??null,failuresInARow:m.feed_failures??0};}
   setMetric(k,v){this.sql.exec('INSERT INTO metrics VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',k,v);}
   scheduleReconnect(cooldown=null,silent=false){
     // Three unanswered handshakes in a row look like PumpPortal's ban, which ends after an hour without attempts: stay quiet for 65 minutes, then try again.
     if(silent&&cooldown===null&&this.failures>=2)cooldown=BAN_WAIT_MS;
     this.platformCall(p=>p.disconnected());
-    this.failures++;this.setMetric('feed_failures',Math.min(1000,this.failures));const delay=cooldown??Math.min(300000,10000*2**Math.min(5,this.failures-1))+Math.floor(Math.random()*1000);
+    this.failures++;this.setMetric('last_dial_result',2);this.setMetric('feed_failures',Math.min(1000,this.failures));const delay=cooldown??Math.min(300000,10000*2**Math.min(5,this.failures-1))+Math.floor(Math.random()*1000);
     this.nextConnect=Date.now()+delay;this.feedStage=cooldown?'cooldown':'retry_wait';
     this.setMetric('feed_cooldown_until',this.nextConnect); // short waits too, so a restart keeps them
     if(cooldown){this.sql.exec("INSERT INTO metrics VALUES ('feed_cooldown_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",this.feedHandshakeStatus??0);}
@@ -185,13 +188,15 @@ export class Scanner {
     if(r.rowsWritten)this.wake(0);
   }
   async tick(){
+    this.setMetric('last_tick',Date.now());
     await this.watchdog();
+    let dialling=null;
     if(!this.enabled()){if(this.sock){const s=this.sock;this.sock=null;try{s.close();}catch{}}return;}
     const now=Date.now();
     if(this.sock&&((now-this.lastWire>120000)||(now-this.connectedSince>14*60*1000&&now-this.lastEvent>60000))){
       const s=this.sock;this.sock=null;try{s.close();}catch{};this.nextConnect=0;
     }
-    if(!this.sock&&!this.connecting){if(now>=this.nextConnect)this.ctx.waitUntil(this.connect());else if(this.nextConnect-now<=60000)this.wake(this.nextConnect-now);}
+    if(!this.sock&&!this.connecting){if(now>=this.nextConnect)dialling=this.connect();else if(this.nextConnect-now<=60000)this.wake(this.nextConnect-now);}
     if(now-this.lastCleanup>3600000){
       this.sql.exec("UPDATE events SET state=2 WHERE state=0 AND kind='detail' AND received<?",now-300000);
       this.sql.exec('DELETE FROM events WHERE state<>0 AND received<?',now-7*86400000);this.lastCleanup=now;
@@ -201,6 +206,8 @@ export class Scanner {
     if(this.platform&&validHook(this.env.DISCORD_SHADOW_WEBHOOK)&&!this.shadowing){this.shadowing=true;this.ctx.waitUntil(this.platform.deliver({shadow:this.env.DISCORD_SHADOW_WEBHOOK}).catch(()=>{this.platformError='shadow_delivery_failed';}).finally(()=>{this.shadowing=false;}));}
     if(!this.draining){this.draining=true;this.ctx.waitUntil(this.drain().catch(()=>{this.error='delivery_failed';}).finally(()=>{this.draining=false;this.schedulePending();}));}
     if(!this.detailing&&this.detailsEnabled()&&int(this.env.DETAILS_PER_MINUTE,6,0,30)>0){this.detailing=true;this.ctx.waitUntil(this.doDetail().catch(()=>{this.error='enrichment_failed';}).finally(()=>{this.detailing=false;this.schedulePending();}));}
+    // Stay awake until the handshake is answered or gives up (20 s): left in the background, the object kept restarting before it finished.
+    if(dialling)await dialling.catch(()=>{this.error='connect_failed';});
   }
   schedulePending(){
     const now=Date.now();const row=this.sql.exec('SELECT MIN(due) as due FROM events WHERE state=0 AND kind<>\'detail\'').one();
@@ -284,7 +291,7 @@ export class Scanner {
       const rows=this.sql.exec('SELECT kind,state,COUNT(*) as count FROM events GROUP BY kind,state').toArray().map(r=>({...r,state:['pending','delivered','expired_or_failed'][r.state]}));
       const lat=this.sql.exec("SELECT latency FROM events WHERE kind='launch' AND state=1 AND latency IS NOT NULL ORDER BY received DESC LIMIT 1000").toArray().map(x=>x.latency).sort((a,b)=>a-b);
       const pct=p=>lat.length?lat[Math.ceil(lat.length*p)-1]:null;
-      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),discordStatus:this.discordStatus,discordError:this.discordError,lastDiscordAccepted:this.lastDiscordAccepted?ts(this.lastDiscordAccepted):null,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),storageWrites:writeStats(this),engines:this.engines?this.engines.health():{enabled:false},platform:this.platform?{...this.platformCall(p=>p.health()),shadowWebhookConfigured:validHook(this.env.DISCORD_SHADOW_WEBHOOK),error:this.platformError}:{enabled:false,error:this.platformError},counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
+      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,saved:this.saved(),pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),discordStatus:this.discordStatus,discordError:this.discordError,lastDiscordAccepted:this.lastDiscordAccepted?ts(this.lastDiscordAccepted):null,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),storageWrites:writeStats(this),engines:this.engines?this.engines.health():{enabled:false},platform:this.platform?{...this.platformCall(p=>p.health()),shadowWebhookConfigured:validHook(this.env.DISCORD_SHADOW_WEBHOOK),error:this.platformError}:{enabled:false,error:this.platformError},counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
     }
     return new Response('Not found',{status:404});
   }

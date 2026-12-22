@@ -76,3 +76,16 @@ test('it connects again after the wait and a coin clears the failure count; a la
     assert.equal(new Scanner(c, { DISCORD_LAUNCH_WEBHOOK: HOOK }).failures, 0);
   } finally { globalThis.fetch = real; }
 });
+test('a tick stays awake until the handshake is settled, and saves the result for the next start', async () => {
+  const real = globalThis.fetch, c = ctx();
+  try {
+    let answer; const ws = { readyState: 1, addEventListener() {}, accept() {}, send() {}, close() {} };
+    let s = scanner(c, () => new Promise(r => { answer = r; })); s.handshakeMs = 500; let done = false;
+    const t = s.tick().then(() => { done = true; }); await new Promise(r => setTimeout(r, 30));
+    assert.equal(done, false); assert.equal(s.saved().lastDialResult, 'no_answer_recorded');
+    answer({ status: 101, webSocket: ws }); await t; assert.equal(s.feedStage, 'connected'); assert.equal(s.saved().lastDialResult, 'connected');
+    const c2 = ctx(); s = scanner(c2, () => new Promise(() => {})); await s.tick(); assert.equal(s.saved().failuresInARow, 1);
+    const h = await (await scanner(c2, () => { throw Error('must wait'); }).fetch(new Request('https://internal/health'))).json();
+    assert.equal(h.saved.lastDialResult, 'failed'); assert.ok(h.saved.lastTick);
+  } finally { globalThis.fetch = real; }
+});
