@@ -171,3 +171,14 @@ test('evaluation pacing survives restart', async () => {
   let n=0;b.evaluate=async()=>{n++};await b.step(T0+1000);
   assert.equal(n,0);assert.equal(b.queue.length,1);
 });
+import { HISTORY_DAYS, MAX_MINTS } from './engine-runner.js';
+test('startup reads history one batch at a time and only the last days, so it cannot outgrow the object', () => {
+  const now = 1.8e12, asked = []; let live = 0, most = 0;
+  const sql = { exec(q, ...p) { if (!/FROM p1_chunks/.test(q)) return { toArray: () => [], rowsWritten: 0 };
+    asked.push(p[0]); return { toArray() { throw Error('never load all batches'); }, *[Symbol.iterator]() { for (let i = 0; i < 5; i++) { live++; most = Math.max(most, live); yield { body: JSON.stringify([{ id: 'l' + i, kind: 'launch', mint: 'm' + i, wallet: 'dev', ingestMs: now }, { id: 'g' + i, kind: 'graduation', mint: 'm' + i, ingestMs: now }, { id: 'h' + i, kind: 'graduation', mint: 'm' + i, ingestMs: now }]) }; live--; } } }; } };
+  const r = new EngineRunner({ sql, platform: null, env: {} }).init(now);
+  assert.deepEqual(asked, [now - HISTORY_DAYS * 86400000]); assert.equal(most, 1);
+  assert.equal(r.creators.get('dev').launches, 5); assert.equal(r.creators.get('dev').graduated, 5, 'a repeated graduation counts once');
+  for (let i = 0; i < MAX_MINTS + 50; i++) r.onEvent({ kind: 'launch', mint: 'x' + i, wallet: 'w', ingestMs: 0 }, now, true);
+  assert.equal(r.mintOwner.size, MAX_MINTS);
+});
