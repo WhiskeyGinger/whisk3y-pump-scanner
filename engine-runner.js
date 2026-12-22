@@ -48,6 +48,7 @@ export class Provider {
   }
 }
 
+export const HISTORY_DAYS = 3, MAX_MINTS = 80_000;
 export class EngineRunner {
   constructor({ sql, platform, env = {}, fetch: f }) {
     this.sql = sql; this.platform = platform; this.env = env;
@@ -57,7 +58,8 @@ export class EngineRunner {
     this.rpc = new Provider('solana_rpc', { perMinute: 120, dailyBudget: Number(env.RPC_DAILY_CREDITS) || 10_000 });
     this.jup = new Provider('jupiter', { perMinute: 30 });
     this.watch = new Map();          // mint -> token state
-    this.creators = new Map();       // creator wallet -> { launches, graduated, rugs, mints:Set }
+    this.creators = new Map();       // creator wallet -> { launches, graduated, rugs }
+    this.mintOwner = new Map();      // mint -> creator wallet, until it graduates (oldest first, bounded)
     this.ledger = new Map();         // wallet -> fills (bounded)
     this.coBuy = new Map();          // 'a|b' -> count of tokens co-bought in the same block
     this.queue = [];                 // mints waiting for a full evaluation
@@ -79,22 +81,25 @@ export class EngineRunner {
         catch { this.lastError='cooldown_storage_failed'; }
       };
     }
-    const rows = this.sql.exec('SELECT body FROM p1_chunks WHERE last_ms >= ? ORDER BY id', now - 30 * 86400_000).toArray();
-    for (const r of rows) for (const e of JSON.parse(r.body)) this.onEvent(e, now, true);
+    // One batch at a time and only the last days: loading everything at once outgrew the 128 MB an object may use (Dec 21 outage:
+    // it crashed at every start, so the launch feed never connected). The stored batches themselves are kept for 30 days as before.
+    const rows = this.sql.exec('SELECT body FROM p1_chunks WHERE last_ms >= ? ORDER BY id', now - HISTORY_DAYS * 86400_000);
+    for (const r of rows[Symbol.iterator] ? rows : rows.toArray()) for (const e of JSON.parse(r.body)) this.onEvent(e, now, true);
     return this;
   }
 
   onEvent(e, now = Date.now(), replay = false) {
     if (!e || !e.mint) return;
     if (e.kind === 'launch') {
-      if (e.wallet) { const c = this.creators.get(e.wallet) || { launches: 0, graduated: 0, rugs: 0, mints: new Set() }; if (!c.mints.has(e.mint)) { c.launches++; c.mints.add(e.mint); } this.creators.set(e.wallet, c); }
+      if (e.wallet) { const c = this.creators.get(e.wallet) || { launches: 0, graduated: 0, rugs: 0 }; if (!this.mintOwner.has(e.mint)) { c.launches++; this.mintOwner.set(e.mint, e.wallet); if (this.mintOwner.size > MAX_MINTS) this.mintOwner.delete(this.mintOwner.keys().next().value); } this.creators.set(e.wallet, c); }
       const t = e.observedMs ?? e.ingestMs;
       if (now - t < 120 * MIN && !this.watch.has(e.mint)) this.watch.set(e.mint, { mint: e.mint, launchMs: t, creator: e.wallet, curveKey: e.curveKey || null, name: e.name, symbol: e.symbol, migratedMs: null, pool: e.curveKey || null, evals: 0 });
     } else if (e.kind === 'graduation') {
       const w = this.watch.get(e.mint);
       const t = e.observedMs ?? e.ingestMs;
       if (w) { w.migratedMs ??= t; w.pool = null; }        // the PumpSwap pool is looked up on the next screen
-      for (const c of this.creators.values()) if (c.mints.has(e.mint) && !(c.gradMints ??= new Set()).has(e.mint)) { c.gradMints.add(e.mint); c.graduated++; break; }
+      const owner = this.mintOwner.get(e.mint);            // set to null once counted, so a repeat never counts twice
+      if (owner) { this.creators.get(owner).graduated++; this.mintOwner.set(e.mint, null); }
     }
   }
 
