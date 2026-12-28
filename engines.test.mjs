@@ -130,6 +130,10 @@ test('authorities and execution', () => {
   assert.equal(E.authorities({ program: E.TOKEN_PROGRAM, info: { mintAuthority: 'X', freezeAuthority: null } }).status, 'REJECT');
   assert.equal(E.authorities({ program: E.TOKEN_2022, info: { extensions: [{ extension: 'transferHook' }] } }).status, 'REJECT');
   assert.equal(E.authorities({ program: E.TOKEN_2022, info: { extensions: [{ extension: 'metadataPointer' }] } }).status, 'PASS');
+  // The real on-chain address, written out: comparing the constant with itself hid a wrong address (2026-12-28).
+  const real2022 = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+  assert.deepEqual(E.authorities({ program: real2022, info: { mintAuthority: null, freezeAuthority: null, extensions: [{ extension: 'metadataPointer' }] } }), { status: 'PASS', fails: [], program: 'token-2022' });
+  assert.deepEqual(E.authorities({ program: 'SomeOtherProgram', info: {} }).fails, ['unknown token program']);
   assert.equal(E.authorities(null).status, 'HOLD');
   const q = { outAmount: '32287', priceImpactPct: '0.013', routePlan: [{ swapInfo: { label: 'Pump.fun' } }] };   // probe sample 2026-12-13
   assert.equal(E.execution(q, 'new', 2000).status, 'PASS');
