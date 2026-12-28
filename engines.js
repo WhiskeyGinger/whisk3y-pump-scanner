@@ -10,7 +10,7 @@
 export const RULES_VERSION = 'p2-rules-v2.0';
 export const PUMP_PROGRAM = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P';
 export const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
-export const TOKEN_2022 = 'TokenzQdBNbLqP5VEhdkAS14EPFLZUbVt14KjVPbx8i';
+export const TOKEN_2022 = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
 export const WSOL = 'So11111111111111111111111111111111111111112';
 
 // Pump.fun bonding curve constants (6-decimal token, 1B supply): virtual start 30 SOL / 1,073,000,000 tokens,
