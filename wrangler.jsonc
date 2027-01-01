@@ -28,6 +28,7 @@
     "DETAILS_PER_MINUTE": "6",
     "MAX_ALERT_AGE_SECONDS": "300",
     "MIN_DEV_BUY_SOL": "0",
-    "PUMP_ONLY": "true"
+    "PUMP_ONLY": "true",
+    "FEED_HOST": "worker"
   }
 }
