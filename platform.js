@@ -75,7 +75,7 @@ export class Platform {
     this.buffer = [];
     this.seen = new Map();          // id -> ingestMs, last 2 h: drops repeats across reconnects
     this.lastFlush = 0;
-    this.disconnectedAt = null;
+    this.disconnectedAt = null; this.gapReason = null;
     this.counts = { ingested: 0, duplicates: 0, invalid: 0, chunks: 0, flushErrors: 0, delivered: 0, deadLettered: 0 };
   }
 
@@ -125,14 +125,14 @@ export class Platform {
 
   connected(now = Date.now()) {
     if (this.disconnectedAt != null) {
-      this.sql.exec('INSERT OR REPLACE INTO p1_gaps VALUES (?,?,?)', this.disconnectedAt, now, 'feed_disconnected');
+      this.sql.exec('INSERT OR REPLACE INTO p1_gaps VALUES (?,?,?)', this.disconnectedAt, now, this.gapReason || 'feed_disconnected');
       this.disconnectedAt = null;
     }
   }
 
   disconnected(now = Date.now(), reason = 'feed_disconnected') {
     if (this.disconnectedAt != null) return;
-    this.disconnectedAt = now;
+    this.disconnectedAt = now; this.gapReason = reason;
     this.sql.exec('INSERT OR REPLACE INTO p1_gaps VALUES (?,?,?)', now, null, reason);
   }
 

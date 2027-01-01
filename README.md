@@ -71,3 +71,13 @@ Deploy by replacing worker.js and engine-runner.js, adding the updated engine-ru
 - Retains v1.2.2 persistent RPC budget and existing alert path; no new subscriptions or additional providers. Cooldown storage failure is reported and the in-memory cooldown remains in effect; persistent minute rate accounting and account-wide budget enforcement are not implemented.
 - Deploy only worker.js, engine-runner.js, engine-runner.test.mjs and README.md over existing Phase 2 repository. Do not overwrite existing Wrangler config, secrets or Durable Object migration tags. Run npm test first. The test suite was run against restored local source, not the live Cloudflare Worker.
 - Verify /health version 1.2.3; inspect feedConnected, discordStatus, engines.rpcReservedToday and providers.*.backoffUntil. If unavailable or failing, roll back to the previous working deployment. Leave paid features disabled and shadow alerts private. Caller Intelligence, transaction decoding, historical and live caller collection, and graduated fallback remain separate pending milestones.
+
+## v1.3.0 — the feed socket moves to the minute worker (2027-01-01, Ultimate issue #231)
+
+- Why: an outgoing socket keeps a Durable Object awake, and that is billed around the clock (about 343,000 GB-s a month for this object alone; 400,000 are included for the whole account). `feed-host.js` holds the one PumpPortal connection in the minute cron's worker, which is billed for CPU time only. The object gets every message at once over a hibernatable socket and can rest in between.
+- One connection at a time, always: the object decides who dials. Every 12.5 to 14 minutes the next worker takes over, 0.3 s after the old connection was closed. Each handover is stored as a gap (`feed_handover`), so a replay over one still says `complete: false`.
+- If the worker disappears, the object dials itself after 5 seconds (the old way) and hands the feed back at the next minute. Refusals, bans and silence keep the same waiting times as before.
+- `timed.js`: request limits end when the answer is in. `AbortSignal.timeout` kept the object awake until the full limit had passed.
+- Unchanged: alerts, channels, duplicates, storage, engines, budgets, `/alpha-feed`. `/health` → `feedHost`.
+- Measured locally on workerd, 120 s, one launch per 4.3 s, Discord answering in 200 ms: awake 100 % before, 4.5 % after; 27 of 27 launches stored and posted in both. Not yet measured in production.
+- Roll back without a deploy of older code: `FEED_HOST=object`.

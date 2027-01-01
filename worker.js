@@ -1,7 +1,9 @@
 // Whisk3y Pump Scanner | read-only, no trading or paid trade-stream methods.
 import { Platform } from './platform.js';
 import { EngineRunner } from './engine-runner.js';
-const VERSION = '1.2.6';
+import { timed } from './timed.js';
+import { runFeed, HOST } from './feed-host.js';
+const VERSION = '1.3.0';
 // Counts SQL rows written (Durable Object free/paid budgets are per row written) so /health shows where writes go.
 function countingSql(raw, owner) {
   owner.rowsWritten = 0; owner.rowsWrittenSince = Date.now();
@@ -45,7 +47,7 @@ export function detailEmbed(e,d,now=Date.now()){
   return {title:'🔎 TOKEN SNAPSHOT | '+e.name+' ($'+e.symbol+')',url:'https://pump.fun/coin/'+e.mint,color:0x3498db,fields,description:'Account concentration can include bonding curves, pool vaults and multiple accounts per owner. Missing data is not a safety signal.',timestamp:ts(now),footer:{text:'WHISK3Y • Read-only snapshot • Not audited or a buy signal'}};
 }
 async function fetchTimed(url,opts={},ms=6000){
-  return fetch(url,{...opts,signal:AbortSignal.timeout(ms),redirect:'manual'});
+  return timed(signal=>fetch(url,{...opts,signal,redirect:'manual'}),ms);
 }
 async function rpc(url,method,params){
   if(!url)return null;
@@ -76,7 +78,7 @@ export async function postDiscord(url,embeds){
     return {permanent:r.status>=300&&r.status<500,status:r.status,retry:r.status>=500,error:'http_'+r.status};
   }catch(err){const m=String(err?.message??'');const tag=/timeout|timed out|abort/i.test(m)?'timeout_or_abort':/redirect/i.test(m)?'redirect_configuration':/network|connection|disconnected|fetch/i.test(m)?'network':'runtime_exception';return {retry:true,status:0,error:tag};}
 }
-const MAX_PENDING=2000, ALARM_MS=30000, HANDSHAKE_MS=20000, BAN_WAIT_MS=65*60000;
+const MAX_PENDING=2000, ALARM_MS=30000, HANDSHAKE_MS=20000, BAN_WAIT_MS=65*60000, HOST_SILENT_MS=45000, HOST_REDIAL_MS=5000;
 export class Scanner {
   constructor(ctx,env){
     this.ctx=ctx;this.env=env;this.sql=countingSql(ctx.storage.sql,this);
@@ -88,7 +90,7 @@ export class Scanner {
     this.sock=null;this.connecting=null;this.draining=false;this.detailing=false;this.nextConnect=0;this.failures=0;this.lastWire=0;this.lastEvent=0;this.connectedSince=0;this.detailWindow=0;this.detailCount=0;this.hookReady=new Map();this.timer=null;this.timerAt=0;this.lastCleanup=0;this.error=null;
     this.discordStatus=null;this.discordError=null;this.lastDiscordAccepted=null;this.feedStage='idle';this.feedError=null;this.feedHandshakeStatus=null;this.lastConnectAttempt=0;this.lastFeedCloseCode=null;
     // WHISK3Y Blueprint Phase 1 platform, shadow mode. Isolated: any failure here leaves the alerts untouched.
-    this.platform=null;this.platformError=null;
+    this.platform=null;this.platformError=null;this.born=Date.now();this.lastBeat=0;this.handovers=0;
     if(env.PLATFORM_ENABLED!=='false'){try{this.platform=new Platform(this.sql,{txn:fn=>ctx.storage.transactionSync(fn)}).init();}catch{this.platformError='init_failed';}}
     // Phase 2 engines (shadow). ENGINES_ENABLED=false turns them off; they need the platform.
     this.engines=null;
@@ -111,15 +113,15 @@ export class Scanner {
   detailsEnabled(){const u=this.env.DISCORD_DETAILS_WEBHOOK;return validHook(u)&&u!==this.env.DISCORD_LAUNCH_WEBHOOK&&u!==this.env.DISCORD_GRADUATED_WEBHOOK;}
   hook(kind){return kind==='detail'?this.env.DISCORD_DETAILS_WEBHOOK:kind==='graduation'?(this.env.DISCORD_GRADUATED_WEBHOOK||this.env.DISCORD_LAUNCH_WEBHOOK):this.env.DISCORD_LAUNCH_WEBHOOK;}
   async connect(){
-    if(this.sock?.readyState===1||this.connecting||Date.now()<this.nextConnect||!this.enabled())return;
+    if(this.sock?.readyState===1||this.connecting||this.host()||Date.now()<this.nextConnect||!this.enabled())return;
     const run=async()=>{
       this.lastConnectAttempt=Date.now();this.setMetric('last_dial',this.lastConnectAttempt);this.setMetric('last_dial_result',0);this.feedStage='handshake';this.feedHandshakeStatus=null;
       try{
-        const suffix=this.env.PUMPPORTAL_API_KEY?'?api-key='+encodeURIComponent(this.env.PUMPPORTAL_API_KEY):'';
+        const base=this.env.PUMPPORTAL_URL||'https://pumpportal.fun/api/data',suffix=this.env.PUMPPORTAL_API_KEY?'?api-key='+encodeURIComponent(this.env.PUMPPORTAL_API_KEY):'';
         // Cloudflare's documented WebSocket upgrade path. No AbortSignal or
         // redirect-following: retain the handshake status and never forward a key.
         // A handshake that is never answered used to leave the scanner waiting forever (Dec 21 outage), so it gives up after 20 s.
-        const dial=fetch('https://pumpportal.fun/api/data'+suffix,{headers:{Upgrade:'websocket'},redirect:'manual'});
+        const dial=fetch(base+suffix,{headers:{Upgrade:'websocket'},redirect:'manual'});
         let late=false,timer;
         dial.then(x=>{if(late&&x.webSocket){try{x.webSocket.accept();x.webSocket.close(1000,'Too late');}catch{}}},()=>{});
         const r=await Promise.race([dial,new Promise((_,no)=>{timer=setTimeout(()=>{late=true;no(new Error('timeout'));},this.handshakeMs??HANDSHAKE_MS);})]).finally(()=>clearTimeout(timer));
@@ -134,15 +136,7 @@ export class Scanner {
         }
         this.feedStage='accepting';
         this.sock=ws;this.lastWire=Date.now();this.connectedSince=Date.now();
-        ws.addEventListener('message',ev=>{if(this.sock!==ws)return;this.lastWire=Date.now();try{const data=JSON.parse(typeof ev.data==='string'?ev.data:new TextDecoder().decode(ev.data));for(const raw of Array.isArray(data)?data:[data]){
-          if(raw&&typeof raw==='object'&&(raw.error||typeof raw.message==='string'&&/error|invalid|denied|unauthorized|forbidden|rate.limit/i.test(raw.message))){
-            this.feedError='subscription_rejected';this.error=this.feedError;this.feedStage='subscription_rejected';
-            this.sock=null;try{ws.close(1000,'Subscription rejected');}catch{}
-            this.scheduleReconnect(3600000);break;
-          }
-          this.platformCall(p=>p.ingest(raw));
-          this.ingest(raw);
-        }}catch{this.error='message_parse_failed';}});
+        ws.addEventListener('message',ev=>{if(this.sock!==ws)return;this.onWire(typeof ev.data==='string'?ev.data:new TextDecoder().decode(ev.data),()=>{this.sock=null;try{ws.close(1000,'Subscription rejected');}catch{}});});
         const lost=(ev)=>{if(this.sock!==ws)return;this.sock=null;this.platformCall(p=>p.disconnected());this.lastFeedCloseCode=Number.isInteger(ev?.code)?ev.code:null;this.feedError='socket_'+(this.lastFeedCloseCode??'error');this.error=this.feedError;try{ws.close();}catch{};this.scheduleReconnect(this.lastFeedCloseCode===1008?3600000:null);};
         ws.addEventListener('close',lost);ws.addEventListener('error',lost);
         ws.accept();
@@ -162,6 +156,59 @@ export class Scanner {
     };
     this.connecting=run();try{await this.connecting;}finally{this.connecting=null;}
   }
+  // One PumpPortal message, from our own socket or from the worker that holds it.
+  onWire(text,drop){
+    this.lastWire=Date.now();try{const data=JSON.parse(text);for(const raw of Array.isArray(data)?data:[data]){
+      if(raw&&typeof raw==='object'&&(raw.error||typeof raw.message==='string'&&/error|invalid|denied|unauthorized|forbidden|rate.limit/i.test(raw.message))){
+        this.feedError='subscription_rejected';this.error=this.feedError;this.feedStage='subscription_rejected';drop();
+        this.scheduleReconnect(3600000);break;
+      }
+      this.platformCall(p=>p.ingest(raw));
+      this.ingest(raw);
+    }}catch{this.error='message_parse_failed';}
+  }
+  // ── the feed held by the minute worker (feed-host.js). FEED_HOST=object is the old way: this object keeps the socket itself. ──
+  hostOn(){return this.env.FEED_HOST==='worker'&&typeof this.ctx.acceptWebSocket==='function';}
+  hostsOf(role){return typeof this.ctx.getWebSockets==='function'?this.ctx.getWebSockets('feed').filter(w=>{try{return w.readyState===1&&w.deserializeAttachment()?.role===role;}catch{return false;}}):[];}
+  host(){return this.hostsOf('active')[0]??null;}
+  feedLive(){if(this.sock?.readyState===1)return true;const h=this.host();return Boolean(h&&h.deserializeAttachment().up);}
+  // May this worker hold the feed? One active, at most one waiting. 409 = not now, the next minute asks again.
+  hostFeed(req){
+    const now=Date.now(),no=why=>Response.json({error:why},{status:409});
+    if(!this.hostOn()||!this.enabled())return no('off');if(req.headers.get('upgrade')?.toLowerCase()!=='websocket')return new Response('Upgrade required',{status:426});
+    const active=this.host();if(this.connecting)return no('dialling');
+    if(active){if(this.hostsOf('standby').length||now-active.deserializeAttachment().at<(this.handMs??HOST.handMs))return no('busy');}
+    else if(now<this.nextConnect)return no('waiting');
+    const [client,server]=Object.values(new WebSocketPair());this.ctx.acceptWebSocket(server,['feed']);
+    if(active){server.serializeAttachment({role:'standby',at:now});try{active.send('stop');}catch{this.hostGone(active);}}   // the old one closes PumpPortal, says "end", then this one may dial
+    else{let wait=0;if(this.sock){const s=this.sock;this.sock=null;try{s.close();}catch{}wait=300;this.platformCall(p=>p.disconnected(now,'feed_handover'));}this.hostGo(server,wait);}
+    return new Response(null,{status:101,webSocket:client});
+  }
+  hostGo(ws,wait=0){
+    const now=Date.now();ws.serializeAttachment({role:'active',at:now,up:false});this.lastBeat=now;this.lastConnectAttempt=now;this.setMetric('last_dial',now);this.setMetric('last_dial_result',0);this.feedStage='handshake';this.feedHandshakeStatus=null;
+    try{ws.send(wait?'go:'+wait:'go');}catch{this.hostGone(ws);}
+  }
+  retire(ws){try{ws.serializeAttachment({role:'done',at:Date.now()});}catch{}try{ws.close(1000,'Done');}catch{}}
+  // The active worker stopped. Planned: the waiting one dials. Nobody waiting: this object dials itself until the next minute's worker takes over.
+  hostEnded(ws,planned){
+    this.retire(ws);this.platformCall(p=>p.disconnected(Date.now(),planned?'feed_handover':'feed_disconnected'));const next=this.hostsOf('standby')[0];
+    if(next){this.handovers++;this.hostGo(next,300);return;}
+    this.feedStage='retry_wait';this.nextConnect=Date.now()+(planned?300:HOST_REDIAL_MS);this.wake(planned?300:HOST_REDIAL_MS);
+  }
+  hostGone(ws){this.feedError='feed_worker_lost';this.error=this.feedError;this.hostEnded(ws,false);}
+  hostFailed(ws,cooldown,silent=false){this.retire(ws);for(const w of this.hostsOf('standby'))this.retire(w);this.scheduleReconnect(cooldown,silent);}
+  async webSocketMessage(ws,msg){
+    const a=ws.deserializeAttachment();if(a?.role!=='active'||typeof msg!=='string')return;this.lastBeat=Date.now();const k=msg[0];
+    if(k==='h')return;
+    if(k==='m'){this.onWire(msg.slice(1),()=>{for(const w of [ws,...this.hostsOf('standby')])this.retire(w);});return;}
+    if(k!=='j')return;let j;try{j=JSON.parse(msg.slice(1));}catch{return;}
+    if(j.t==='up'){ws.serializeAttachment({...a,up:true});this.feedHandshakeStatus=101;this.setMetric('last_dial_result',1);this.lastWire=this.connectedSince=Date.now();this.feedStage='connected';this.feedError=null;this.error=null;this.nextConnect=0;this.platformCall(p=>p.connected());}
+    else if(j.t==='end')this.hostEnded(ws,true);
+    else if(j.t==='fail'){const st=Number.isInteger(j.status)?j.status:null;this.feedHandshakeStatus=st;this.feedError=String(j.tag||'handshake_exception').replace(/[^a-z0-9_]/g,'').slice(0,40);this.error=this.feedError;this.hostFailed(ws,[401,403,429].includes(st)?3600000:null,this.feedError==='handshake_timeout');}
+    else if(j.t==='lost'){this.lastFeedCloseCode=Number.isInteger(j.code)?j.code:null;this.feedError='socket_'+(this.lastFeedCloseCode??'error');this.error=this.feedError;this.hostFailed(ws,this.lastFeedCloseCode===1008?3600000:null);}
+  }
+  async webSocketClose(ws){let a=null;try{a=ws.deserializeAttachment();}catch{}if(a?.role==='active')this.hostGone(ws);else this.retire(ws);}
+  async webSocketError(ws){return this.webSocketClose(ws);}
   // Survives restarts, so /health can tell a feed that never connects from an object that keeps being restarted.
   saved(){const m=Object.fromEntries(this.sql.exec("SELECT key,value FROM metrics WHERE key IN ('last_tick','last_dial','last_dial_result','feed_failures')").toArray().map(x=>[x.key,x.value]));
     return {lastTick:m.last_tick?ts(m.last_tick):null,lastDial:m.last_dial?ts(m.last_dial):null,lastDialResult:m.last_dial===undefined?null:['no_answer_recorded','connected','failed'][m.last_dial_result]??null,failuresInARow:m.feed_failures??0};}
@@ -191,12 +238,14 @@ export class Scanner {
     this.setMetric('last_tick',Date.now());
     await this.watchdog();
     let dialling=null;
-    if(!this.enabled()){if(this.sock){const s=this.sock;this.sock=null;try{s.close();}catch{}}return;}
+    if(!this.enabled()){for(const r of ['standby','active'])for(const w of this.hostsOf(r))this.retire(w);if(this.sock){const s=this.sock;this.sock=null;try{s.close();}catch{}}return;}
     const now=Date.now();
     if(this.sock&&((now-this.lastWire>120000)||(now-this.connectedSince>14*60*1000&&now-this.lastEvent>60000))){
       const s=this.sock;this.sock=null;try{s.close();}catch{};this.nextConnect=0;
     }
-    if(!this.sock&&!this.connecting){if(now>=this.nextConnect)dialling=this.connect();else if(this.nextConnect-now<=60000)this.wake(this.nextConnect-now);}
+    // A worker that went silent, or a feed without one message for two minutes: start again. The times count from this object's own start.
+    {const h=this.host();if(h){if(!this.hostOn())this.hostEnded(h,true);else if(now-Math.max(this.lastBeat,this.born)>HOST_SILENT_MS||h.deserializeAttachment().up&&now-Math.max(this.lastWire,this.born)>120000)this.hostGone(h);}}
+    if(!this.sock&&!this.connecting&&!this.host()){if(now>=this.nextConnect)dialling=this.connect();else if(this.nextConnect-now<=60000)this.wake(this.nextConnect-now);}
     if(now-this.lastCleanup>3600000){
       this.sql.exec("UPDATE events SET state=2 WHERE state=0 AND kind='detail' AND received<?",now-300000);
       this.sql.exec('DELETE FROM events WHERE state<>0 AND received<?',now-7*86400000);this.lastCleanup=now;
@@ -262,6 +311,7 @@ export class Scanner {
   async alarm(){await this.ctx.storage.setAlarm(Date.now()+ALARM_MS);await this.tick();}
   // Read-only handoff: accessible ONLY through a same-account Durable Object binding.
   // No public route, no new writes, no additional PumpPortal connection.
+  hostHealth(){const h=this.host(),a=h?.deserializeAttachment();return {mode:this.hostOn()?'worker':'object',heldBy:this.sock?.readyState===1?'object':a?.up?'worker':null,since:a?ts(a.at):null,waiting:this.hostsOf('standby').length,handovers:this.handovers,awakeFor:Math.round((Date.now()-this.born)/1000)};}
   alphaFeed(since, now=Date.now()){
     const cutoff=Math.max(now-15*60000,Math.min(now,Number.isFinite(since)?since:now-180000));
     const cap=480;
@@ -270,10 +320,11 @@ export class Scanner {
     const pending=['launch','graduation'].flatMap(kind=>this.sql.exec("SELECT id,kind,received FROM events WHERE state=0 AND kind=? AND due>=? AND received>=? ORDER BY due DESC LIMIT ?",kind,cutoff,cutoff,cap+1).toArray());
     const rows=[...done,...pending].sort((a,b)=>b.received-a.received);
     const events=rows.slice(0,cap).map(r=>({mint:r.id.slice(r.kind.length+1),kind:r.kind,received:r.received})).filter(r=>BASE58.test(r.mint)&&r.received<=now);
-    return {bridgeVersion:1,version:VERSION,events,limited:rows.length>cap,feedConnected:this.sock?.readyState===1,lastEvent:this.lastEvent||null,asOf:now};
+    return {bridgeVersion:1,version:VERSION,events,limited:rows.length>cap,feedConnected:this.feedLive(),lastEvent:this.lastEvent||null,asOf:now};
   }
   async fetch(req){
     const path=new URL(req.url).pathname;
+    if(path==='/feed-host')return this.hostFeed(req);   // only through this worker's own binding
     if(path==='/tick'){await this.tick();return Response.json({ok:true});}
     if(path==='/platform-replay'&&req.method==='GET'){
       if(!this.platform)return Response.json({enabled:false,error:this.platformError},{status:503});
@@ -291,7 +342,7 @@ export class Scanner {
       const rows=this.sql.exec('SELECT kind,state,COUNT(*) as count FROM events GROUP BY kind,state').toArray().map(r=>({...r,state:['pending','delivered','expired_or_failed'][r.state]}));
       const lat=this.sql.exec("SELECT latency FROM events WHERE kind='launch' AND state=1 AND latency IS NOT NULL ORDER BY received DESC LIMIT 1000").toArray().map(x=>x.latency).sort((a,b)=>a-b);
       const pct=p=>lat.length?lat[Math.ceil(lat.length*p)-1]:null;
-      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.sock?.readyState===1,feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,saved:this.saved(),pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),discordStatus:this.discordStatus,discordError:this.discordError,lastDiscordAccepted:this.lastDiscordAccepted?ts(this.lastDiscordAccepted):null,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),storageWrites:writeStats(this),engines:this.engines?this.engines.health():{enabled:false},platform:this.platform?{...this.platformCall(p=>p.health()),shadowWebhookConfigured:validHook(this.env.DISCORD_SHADOW_WEBHOOK),error:this.platformError}:{enabled:false,error:this.platformError},counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
+      return Response.json({service:'Whisk3y Pump Scanner',version:VERSION,enabled:this.enabled(),feedConnected:this.feedLive(),feedHost:this.hostHealth(),feedStage:this.feedStage,feedHandshakeStatus:this.feedHandshakeStatus,feedError:this.feedError,lastConnectAttempt:this.lastConnectAttempt?ts(this.lastConnectAttempt):null,nextReconnectAt:this.nextConnect>Date.now()?ts(this.nextConnect):null,lastFeedCloseCode:this.lastFeedCloseCode,saved:this.saved(),pumpPortalKeyConfigured:Boolean(this.env.PUMPPORTAL_API_KEY),discordStatus:this.discordStatus,discordError:this.discordError,lastDiscordAccepted:this.lastDiscordAccepted?ts(this.lastDiscordAccepted):null,lastFeedMessage:this.lastWire?ts(this.lastWire):null,lastTokenEvent:this.lastEvent?ts(this.lastEvent):null,launchConfigured:validHook(this.env.DISCORD_LAUNCH_WEBHOOK),graduationConfigured:validHook(this.hook('graduation')),detailsConfigured:this.detailsEnabled(),rpcConfigured:Boolean(this.env.SOLANA_RPC_URL),storageWrites:writeStats(this),engines:this.engines?this.engines.health():{enabled:false},platform:this.platform?{...this.platformCall(p=>p.health()),shadowWebhookConfigured:validHook(this.env.DISCORD_SHADOW_WEBHOOK),error:this.platformError}:{enabled:false,error:this.platformError},counts:rows,overflow:this.sql.exec("SELECT value FROM metrics WHERE key='overflow'").toArray()[0]?.value??0,latency:{metric:'feed receipt to Discord HTTP acceptance, not blockchain-to-screen',samples:lat.length,p50Ms:pct(.5),p95Ms:pct(.95)},lastError:this.error});
     }
     return new Response('Not found',{status:404});
   }
@@ -311,5 +362,8 @@ export default {
     if(path==='/start'&&req.method==='POST'&&env.ADMIN_TOKEN&&req.headers.get('authorization')==='Bearer '+env.ADMIN_TOKEN)return stub(env).fetch('https://internal/tick');
     return new Response('Not found',{status:404});
   },
-  async scheduled(_event,env,ctx){ctx.waitUntil(stub(env).fetch('https://internal/tick'));}
+  async scheduled(_event,env,ctx){
+    ctx.waitUntil(runFeed(env,stub(env)).catch(()=>{}));   // first, so the tick below does not dial itself
+    ctx.waitUntil(stub(env).fetch('https://internal/tick').then(r=>r.body?.cancel()));
+  }
 };

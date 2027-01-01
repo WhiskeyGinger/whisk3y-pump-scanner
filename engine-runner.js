@@ -6,6 +6,7 @@
 // state, mint authorities, holders, wallet freshness), Jupiter lite API (sell simulation). Each adapter has a budget,
 // a circuit breaker and p50/p95 latency (items 015, 017). Missing data never passes a gate: it holds.
 import * as E from './engines.js';
+import { timed } from './timed.js';
 
 const GT = 'https://api.geckoterminal.com/api/v2/networks/solana';
 const JUP = 'https://lite-api.jup.ag/swap/v1/quote';
@@ -30,7 +31,7 @@ export class Provider {
     this.minute.n++; this.day.used += units; this.calls++;
     const t0 = Date.now();
     try {
-      const res = await fetchFn(url, { ...init, signal: AbortSignal.timeout?.(10_000), redirect: 'manual' });
+      const res = await timed(signal => fetchFn(url, { ...init, signal, redirect: 'manual' }), 10_000);
       this.lat.push(Date.now() - t0); if (this.lat.length > 200) this.lat.shift();
       if (res.status === 429) { this.rateLimited++; const header = res.headers?.get?.('retry-after'); const secs = Number(header); const retry = header && Number.isFinite(secs) && secs >= 0 ? secs * 1000 : header ? Date.parse(header) - now : 0; this.trip(now, Math.max(2 * MIN, Number.isFinite(retry) ? retry : 0), 'http_429'); await res.arrayBuffer().catch(() => {}); return { ok: false, status: 429 }; }
       if (!res.ok) { this.errors++; this.fail(now, 'http_' + res.status); await res.arrayBuffer().catch(() => {}); return { ok: false, status: res.status }; }
